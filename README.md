@@ -120,10 +120,11 @@ Off until you switch it on. `brew ripgrep` searches every Homebrew formula and c
 
 Off until you switch it on. An AppleScript saved under an alias runs when you type the alias: `quitall`, Return. `script` lists the saved ones; Command-K on one offers Show in Finder and Delete.
 
-Scripts are written in Settings › Plugins › Scripts, with the assistant you already use for Ask (its default tool). The page is a conversation on the left and the script on the right. Type what the script should do and use the two buttons under the conversation:
+Scripts are written in Settings › Plugins › Scripts, with the assistant you already use for Ask (its default tool). The page is a conversation on the left and the script on the right. Type in the message box and press Return or the arrow in it (Shift-Return starts a new line; the box grows as you type):
 
-- **Generate** (or Return) sends your message and puts the script on the right. After that, each message changes it: a fix is made to the same script, and a different request replaces it. You can also edit the script by hand.
-- **Review** has the assistant read the script back, in the conversation: what it does step by step, which apps it controls, anything that deletes, sends or runs shell commands, and whether to change it first. The next message takes the review into account.
+- Say what the script should do, and it appears on the right.
+- After that, each message changes it: a fix is made to the same script, and a different request replaces it. You can also edit the script by hand.
+- Ask for a review ("review it") and the assistant answers in the conversation: what the script does step by step, which apps it controls, anything that deletes, sends or runs shell commands, and whether to change it first.
 
 Above the script, choose a saved one or New Script and give it an alias; **Save** keeps it as `~/.config/rusty-spotlight/scripts/<alias>.applescript`.
 

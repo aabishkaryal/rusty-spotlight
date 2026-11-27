@@ -170,7 +170,7 @@ static ALL: &[Entry] = &[
         meta: Meta {
             id: "scripts",
             name: "Scripts",
-            blurb: "AppleScripts under an alias: typing the alias runs one. Write them below with your assistant: Generate, then Review. Nothing runs until you save it.",
+            blurb: "AppleScripts under an alias: typing the alias runs one. Write them below in a conversation with your assistant. Nothing runs until you save it.",
             default_on: false,
         },
         make: None,

@@ -199,10 +199,10 @@ grok = ["grok", "-p", "{question}", "--no-subagents"]
 # ignore_apps = ["com.apple.Passwords", "com.apple.keychainaccess"]
 
 # Scripts: AppleScripts kept under an alias; typing the alias runs one, and
-# "script" lists them. They are written in Settings > Plugins > Scripts, where
-# Generate has the default assistant under [ask] write or change the script
-# and Review has it say what the script does and what could go wrong. They
-# are files in ~/.config/rusty-spotlight/scripts, one per alias.
+# "script" lists them. They are written in Settings > Plugins > Scripts, in a
+# conversation with the default assistant under [ask]: say what the script
+# should do, ask for changes, ask for a review. They are files in
+# ~/.config/rusty-spotlight/scripts, one per alias.
 # [plugins.scripts]
 # enabled = true
 "##;

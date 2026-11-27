@@ -1,12 +1,11 @@
 //! Scripts: AppleScripts kept under an alias, and written with the help of an
 //! assistant tool that is already installed (the ones Ask uses).
 //!
-//! They are made in Settings › Plugins › Scripts, which has two buttons:
-//! Generate has the assistant write the script, or change the one in the
-//! editor as the message asks (mended where it is, or written again when the
-//! message asks for something else); Review has it read the script back and
-//! say what it does and what could go wrong. Nothing an assistant prints is
-//! run as it arrives: a script is compiled, never run, before it is saved.
+//! They are made in Settings › Plugins › Scripts, in a conversation: each
+//! message goes to the assistant with the script as it stands, and it either
+//! writes the script (new, mended, or written again) or answers in words, as
+//! when asked to review it. Nothing an assistant prints is run as it
+//! arrives: a script is compiled, never run, before it is saved.
 //! Saved scripts are files in `~/.config/rusty-spotlight/scripts`, one per
 //! alias, and typing the alias in the launcher runs the file with `osascript`.
 
@@ -91,49 +90,56 @@ pub fn delete(saved: &Saved) {
 
 // ---------------------------------------------------------------- what the assistant is asked
 
-const RULES: &str = "Reply with the AppleScript source only: no explanation before or after it, no Markdown, \
-no code fences. It must compile with osacompile on macOS. Prefer scripting the apps directly over pressing keys \
-through System Events. Do not use `do shell script` unless the task cannot be done without it, and never ask \
-for administrator privileges. Do not run tools or modify anything yourself; only write the script.";
+/// How many earlier messages go along with a new one.
+const REMEMBERED: usize = 8;
 
-/// A new script for `message`.
-pub fn prompt_new(message: &str) -> String {
-    format!("Write an AppleScript that does what is asked below. {RULES}\n\nAsked: {message}")
+/// What the assistant is sent for one message: how to answer, the script as
+/// it stands, the conversation so far (`true` marks what the user said), and
+/// the message.
+pub fn prompt(code: &str, earlier: &[(bool, String)], message: &str) -> String {
+    let mut text = String::from(
+        "You are helping someone make an AppleScript for their Mac, in a conversation. Answer their newest message \
+in one of two ways.\n\
+1. If it asks for a script, or for a fix or change to the current one, reply with the whole script inside one \
+fenced block that starts with ```applescript, and at most two plain sentences before it saying what you did. \
+A fix or change keeps everything else in the current script as it is; a different task gets a new script. \
+The script must compile with osacompile on macOS. Prefer scripting the apps directly over pressing keys through \
+System Events. Do not use `do shell script` unless the task cannot be done without it, and never ask for \
+administrator privileges.\n\
+2. If it asks a question, or asks for a review, reply in plain text with no fenced block and no Markdown, in at \
+most twelve short lines. A review says: what the script does, step by step; which apps it controls; anything \
+that deletes, overwrites, closes without saving, sends, or runs shell commands; any mistake that would stop it \
+working; and ends with one line, SAFE TO RUN, or CHANGE FIRST and what to change.\n\
+Do not run tools or modify anything yourself.\n",
+    );
+    if code.trim().is_empty() {
+        text.push_str("\nThere is no script yet.\n");
+    } else {
+        text.push_str(&format!("\nThe current script:\n```applescript\n{}\n```\n", code.trim()));
+    }
+    let from = earlier.len().saturating_sub(REMEMBERED);
+    if !earlier[from..].is_empty() {
+        text.push_str("\nThe conversation so far:\n");
+        for (user, said) in &earlier[from..] {
+            text.push_str(&format!("{}: {}\n", if *user { "They" } else { "You" }, said.trim()));
+        }
+    }
+    text.push_str(&format!("\nTheir newest message: {message}"));
+    text
 }
 
-/// The current script changed as `message` asks: mended where it is, or
-/// written again when the message asks for something else. `review` is what
-/// a review said about it, if one was made.
-pub fn prompt_change(code: &str, review: Option<&str>, message: &str) -> String {
-    let review = review.map(|r| format!("\n\nA review of it said:\n{r}")).unwrap_or_default();
-    format!(
-        "Below is an AppleScript and a request. If the request asks for a fix or a change, change this script \
-and keep everything else in it as it is. If the request describes a different task, write a new script for it. \
-{RULES}\n\nThe script:\n{code}{review}\n\nRequest: {message}"
-    )
-}
-
-/// What a script does and what could go wrong with it.
-pub fn prompt_review(code: &str) -> String {
-    format!(
-        "Review the AppleScript below for someone about to save it and run it on their Mac. As plain text with \
-no Markdown, in at most twelve short lines, say: what it does, step by step; which apps it controls; anything \
-that deletes, overwrites, closes without saving, sends, or runs shell commands; and any mistake that would stop \
-it working. End with one line: SAFE TO RUN, or CHANGE FIRST and what to change. Do not run tools or modify \
-anything; only review.\n\nThe script:\n{code}"
-    )
-}
-
-/// The script inside what an assistant printed: the first fenced block if it
-/// used fences anyway, otherwise everything.
-pub fn extract(output: &str) -> String {
+/// What an assistant printed, as the script in it (its first fenced block,
+/// if there is one) and the words around it.
+pub fn split(output: &str) -> (Option<String>, String) {
     let text = output.trim();
-    let Some(open) = text.find("```") else { return text.to_string() };
+    let Some(open) = text.find("```") else { return (None, text.to_string()) };
     let after = &text[open + 3..];
     // The rest of the opening line is the language name.
     let body = after.split_once('\n').map(|(_, body)| body).unwrap_or("");
-    let body = body.split_once("```").map(|(body, _)| body).unwrap_or(body);
-    body.trim().to_string()
+    let (code, rest) = body.split_once("```").unwrap_or((body, ""));
+    let said = format!("{}\n{}", text[..open].trim(), rest.trim()).trim().to_string();
+    let code = code.trim();
+    ((!code.is_empty()).then(|| code.to_string()), said)
 }
 
 /// Things in a script worth saying before it is saved.
@@ -284,11 +290,15 @@ mod tests {
     }
 
     #[test]
-    fn the_script_is_taken_out_of_fences() {
-        assert_eq!(extract("  return 1\n"), "return 1");
-        assert_eq!(extract("Here you go:\n```applescript\nreturn 1\nreturn 2\n```\nEnjoy"), "return 1\nreturn 2");
-        assert_eq!(extract("```\nreturn 1\n```"), "return 1");
-        assert_eq!(extract("```applescript\nreturn 1"), "return 1");
+    fn a_reply_is_a_script_or_words() {
+        assert_eq!(split("  It lists the apps.\nSAFE TO RUN\n"), (None, "It lists the apps.\nSAFE TO RUN".into()));
+        assert_eq!(
+            split("Terminal now stays open.\n```applescript\nreturn 1\nreturn 2\n```\n"),
+            (Some("return 1\nreturn 2".into()), "Terminal now stays open.".into())
+        );
+        assert_eq!(split("```\nreturn 1\n```"), (Some("return 1".into()), String::new()));
+        assert_eq!(split("```applescript\nreturn 1"), (Some("return 1".into()), String::new()));
+        assert_eq!(split("Sorry.\n```applescript\n```"), (None, "Sorry.".into()));
     }
 
     #[test]
@@ -304,12 +314,19 @@ mod tests {
     }
 
     #[test]
-    fn a_change_carries_the_script_the_review_and_the_request() {
-        let prompt = prompt_change("return 1", Some("returns 1"), "return 2 instead");
-        assert!(prompt.contains("The script:\nreturn 1"));
-        assert!(prompt.contains("A review of it said:\nreturns 1"));
-        assert!(prompt.ends_with("Request: return 2 instead"));
-        assert!(!prompt_change("return 1", None, "x").contains("review of it"));
+    fn a_message_carries_the_script_and_the_conversation() {
+        let earlier = [(true, "quit every app".to_string()), (false, "Done.".to_string())];
+        let text = prompt("return 1", &earlier, "review it");
+        assert!(text.contains("The current script:\n```applescript\nreturn 1\n```"));
+        assert!(text.contains("They: quit every app\nYou: Done.\n"));
+        assert!(text.ends_with("Their newest message: review it"));
+        let first = prompt("", &[], "quit every app");
+        assert!(first.contains("There is no script yet."));
+        assert!(!first.contains("The conversation so far"));
+        // Only the last few messages go along.
+        let long: Vec<(bool, String)> = (0..20).map(|i| (true, format!("message {i}"))).collect();
+        let text = prompt("", &long, "x");
+        assert!(!text.contains("message 11\n") && text.contains("message 12\n"));
     }
 
     // Compiles two scripts that talk to no app; nothing is run.
