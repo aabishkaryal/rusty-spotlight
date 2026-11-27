@@ -120,16 +120,16 @@ Off until you switch it on. `brew ripgrep` searches every Homebrew formula and c
 
 Off until you switch it on. An AppleScript saved under an alias runs when you type the alias: `quitall`, Return. `script` lists the saved ones; Command-K on one offers Show in Finder and Delete.
 
-Scripts are written in Settings › Plugins › Scripts, with the assistant you already use for Ask (its default tool). Type what the script should do and use the two buttons:
+Scripts are written in Settings › Plugins › Scripts, with the assistant you already use for Ask (its default tool). The page is a conversation on the left and the script on the right. Type what the script should do and use the two buttons under the conversation:
 
-- **Generate** writes the script into the editor. Once there is one, the next message changes it: a fix is made to the same script, and a different request replaces it. You can also edit the script by hand.
-- **Review** has the assistant read the script back: what it does step by step, which apps it controls, anything that deletes, sends or runs shell commands, and whether to change it first. The next Generate takes the review into account.
+- **Generate** (or Return) sends your message and puts the script on the right. After that, each message changes it: a fix is made to the same script, and a different request replaces it. You can also edit the script by hand.
+- **Review** has the assistant read the script back, in the conversation: what it does step by step, which apps it controls, anything that deletes, sends or runs shell commands, and whether to change it first. The next message takes the review into account.
 
-Give it an alias and press **Save**. It is kept as `~/.config/rusty-spotlight/scripts/<alias>.applescript`.
+Above the script, choose a saved one or New Script and give it an alias; **Save** keeps it as `~/.config/rusty-spotlight/scripts/<alias>.applescript`.
 
 - Nothing an assistant writes is run as it arrives. A script runs only after you saved it, and only when you press Return on its alias.
 - A script is compiled with `osacompile`, without being run, when it is written and again before it is saved; one that doesn't compile isn't saved.
-- The page says if the script runs shell commands, asks for your password, deletes things, or presses keys.
+- The conversation says if the script runs shell commands, asks for your password, deletes things, or presses keys.
 - The first time a script controls an app, macOS asks whether Rusty Spotlight may. Scripts that press keys or click also need Accessibility.
 - How a run ended is in the log (`~/Library/Logs/rusty-spotlight/launcher.log` for a source install).
 

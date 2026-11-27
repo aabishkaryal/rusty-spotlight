@@ -95,6 +95,10 @@ thread_local! {
     static SCRIPT_PANE: RefCell<Option<ScriptPane>> = const { RefCell::new(None) };
     static SCRIPT_WORK: RefCell<Option<ScriptWork>> = const { RefCell::new(None) };
     static SCRIPT_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
+    /// The conversation on the Scripts page: who spoke (true: the user) and what was said.
+    static SCRIPT_CHAT: RefCell<Vec<(bool, String)>> = const { RefCell::new(Vec::new()) };
+    /// What the last review said, to go along with the next change.
+    static SCRIPT_REVIEW: RefCell<Option<String>> = const { RefCell::new(None) };
     /// Set while controls are being filled in, so their actions do not save.
     static SYNCING: Cell<bool> = const { Cell::new(false) };
 }
@@ -1111,7 +1115,7 @@ fn appearance(mtm: MainThreadMarker) -> Retained<NSViewController> {
 /// The Plugins tab: a list of plugins down the left, the selected one's page
 /// on the right.
 const SIDEBAR_W: f64 = 196.0;
-const PANE_W: f64 = 640.0;
+const PANE_W: f64 = 780.0;
 const PANE_LABEL_W: f64 = 104.0;
 const PLUGINS_H: f64 = 660.0;
 const ROW_H: f64 = 32.0;
@@ -1314,15 +1318,16 @@ fn plugin_pane(index: usize, meta: &crate::plugins::Meta, mtm: MainThreadMarker)
 
 // ---------------------------------------------------------------- scripts page
 
-/// The editor on the Scripts page: a script, its alias, a message for the
-/// assistant, and the two buttons, Generate and Review.
+/// The Scripts page: a conversation with the assistant on the left, with
+/// Generate and Review under it, and the script it is about on the right.
 struct ScriptPane {
+    /// The conversation, and the view its bubbles are laid out in.
+    chat: Retained<NSScrollView>,
+    bubbles: Retained<NSView>,
+    message: Retained<NSTextField>,
     picker: Retained<NSPopUpButton>,
     alias: Retained<NSTextField>,
-    message: Retained<NSTextField>,
     code: Retained<NSTextView>,
-    review: Retained<NSTextView>,
-    status: Retained<NSTextField>,
     buttons: [Retained<NSButton>; 4],
 }
 
@@ -1337,6 +1342,8 @@ enum ScriptWork {
 }
 
 const NEW_SCRIPT: &str = "New Script";
+const CHAT_W: f64 = 272.0;
+const CHAT_HELLO: &str = "Say what the script should do and press Generate. After that, each message changes the script, or replaces it if you ask for something else. Review explains what it does and what could go wrong.";
 
 /// A bordered, scrolling text area in plain text.
 fn text_area(editable: bool, mono: bool, mtm: MainThreadMarker) -> (Retained<NSScrollView>, Retained<NSTextView>) {
@@ -1361,66 +1368,67 @@ fn text_area(editable: bool, mono: bool, mtm: MainThreadMarker) -> (Retained<NSS
 }
 
 fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
-    // Everything sits in the control column, captions to its left, as on
-    // the other pages.
-    let (x, w) = (f.control_x(), PANE_W - f.control_x() - 28.0);
     const GAP: f64 = 8.0;
+    let (top, bottom) = (f.y, PLUGINS_H - 22.0);
     let field = |placeholder: &str| {
         let field = NSTextField::textFieldWithString(&ns(""), mtm);
         field.setPlaceholderString(Some(&ns(placeholder)));
         field
     };
-    // A push button at its natural size, but no narrower than `least`.
-    let push = |title: &str, action: Sel, least: f64| {
-        let b = button(title, action, mtm);
-        let size = b.frame().size;
-        (b, size.width.max(least), size.height)
+    let caption = |f: &Form, text: &str, x: f64, y: f64, w: f64| {
+        let l = label(text, 11.0, true, mtm);
+        f.place(&l, x + 1.0, y, w, 14.0);
     };
 
-    // Which script, and the word that runs it.
-    let picker = popup(&[NEW_SCRIPT], sel!(scriptPicked:), mtm);
-    f.row("Script:", &picker, 220.0, 26.0);
-    f.gap(GAP);
-    let alias = field("quitall");
-    f.row("Alias:", &alias, 220.0, 22.0);
-    f.note("One word. Typing it in the launcher runs the script.");
-    f.separator();
+    // ---- left: the conversation, the message, and the two buttons.
+    let x = 28.0;
+    let generate = button("Generate", sel!(scriptGenerate:), mtm);
+    let review_button = button("Review", sel!(scriptReview:), mtm);
+    let button_h = generate.frame().size.height;
+    let half = (CHAT_W - GAP) / 2.0;
+    f.place(&generate, x, bottom - button_h, half, button_h);
+    f.place(&review_button, x + half + GAP, bottom - button_h, half, button_h);
+    let message = field("What should it do? Or what to change");
+    // Return in the field is Generate.
+    let t = target();
+    unsafe {
+        message.setTarget(Some(&t));
+        message.setAction(Some(sel!(scriptGenerate:)));
+    }
+    let message_top = bottom - button_h - GAP - 24.0;
+    f.place(&message, x, message_top, CHAT_W, 24.0);
 
-    // What to ask for, and the two buttons.
-    let message = field("What should the script do? Or what to change in it");
-    f.row("Ask for:", &message, w, 22.0);
-    f.gap(GAP);
-    let (generate, generate_w, h) = push("Generate", sel!(scriptGenerate:), 96.0);
-    let (review_button, review_w, _) = push("Review", sel!(scriptReview:), 96.0);
-    f.place(&generate, x, f.y, generate_w, h);
-    f.place(&review_button, x + generate_w + GAP, f.y, review_w, h);
-    f.y += h + GAP + 4.0;
+    let chat = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::ZERO);
+    chat.setHasVerticalScroller(true);
+    chat.setBorderType(NSBorderType::BezelBorder);
+    chat.setDrawsBackground(false);
+    let bubbles = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+    chat.setDocumentView(Some(&bubbles));
+    f.place(&chat, x, top, CHAT_W, message_top - GAP - top);
+
+    // ---- right: which script, the word that runs it, and the script itself.
+    let rx = x + CHAT_W + 18.0;
+    let rw = PANE_W - 28.0 - rx;
+    caption(f, "Script", rx, top, 170.0);
+    caption(f, "Alias: typing it in the launcher runs the script", rx + 186.0, top, rw - 186.0);
+    let picker = popup(&[NEW_SCRIPT], sel!(scriptPicked:), mtm);
+    f.place(&picker, rx - 2.0, top + 17.0, 176.0, 26.0);
+    let alias = field("one word, e.g. quitall");
+    f.place(&alias, rx + 186.0, top + 19.0, rw - 186.0, 22.0);
+
+    let delete = button("Delete", sel!(scriptDelete:), mtm);
+    let save = button("Save", sel!(scriptSave:), mtm);
+    f.place(&delete, rx, bottom - button_h, 86.0, button_h);
+    f.place(&save, rx + rw - 96.0, bottom - button_h, 96.0, button_h);
 
     let (scroll, code) = text_area(true, true, mtm);
-    f.caption("AppleScript:", 17.0);
-    f.place(&scroll, x, f.y, w, 190.0);
-    f.y += 190.0 + 5.0;
-    let status = label("Generate writes the script, and afterwards changes it as you ask. Nothing runs until you save it and type its alias.", 11.0, true, mtm);
-    status.setMaximumNumberOfLines(2);
-    f.place(&status, x + 2.0, f.y, w - 4.0, 28.0);
-    f.y += 28.0 + GAP;
+    let code_top = top + 17.0 + 26.0 + GAP + 2.0;
+    f.place(&scroll, rx, code_top, rw, bottom - button_h - GAP - code_top);
+    f.y = bottom;
 
-    let (scroll, review) = text_area(false, false, mtm);
-    f.caption("Review:", 17.0);
-    f.place(&scroll, x, f.y, w, 100.0);
-    f.y += 100.0 + GAP + 4.0;
-
-    // Keeping it is the page's main action, at the trailing edge; removing
-    // it stands apart at the leading one.
-    let (delete, delete_w, _) = push("Delete", sel!(scriptDelete:), 80.0);
-    let (save, save_w, _) = push("Save", sel!(scriptSave:), 96.0);
-    save.setKeyEquivalent(&ns("\r"));
-    f.place(&delete, x, f.y, delete_w, h);
-    f.place(&save, x + w - save_w, f.y, save_w, h);
-    f.y += h;
-
-    SCRIPT_PANE.set(Some(ScriptPane { picker, alias, message, code, review, status, buttons: [generate, review_button, save, delete] }));
+    SCRIPT_PANE.set(Some(ScriptPane { chat, bubbles, message, picker, alias, code, buttons: [generate, review_button, save, delete] }));
     script_fill_picker(None);
+    script_chat_reset();
 }
 
 /// List the saved scripts in the menu and choose `alias`, or New Script.
@@ -1439,17 +1447,82 @@ fn script_fill_picker(alias: Option<&str>) {
     });
 }
 
-/// Say something under the editor; `warning` in red.
-fn script_say(text: &str, warning: bool) {
+// ---- the conversation
+
+fn script_chat_reset() {
+    SCRIPT_CHAT.set(vec![(false, CHAT_HELLO.to_string())]);
+    SCRIPT_REVIEW.set(None);
+    script_chat_draw();
+}
+
+/// The user said something (`user`), or the assistant or the page did.
+fn script_chat_push(user: bool, text: &str) {
+    SCRIPT_CHAT.with_borrow_mut(|chat| chat.push((user, text.to_string())));
+    script_chat_draw();
+}
+
+/// Replace the last thing said: "Writing…" becomes what was written.
+fn script_chat_settle(text: &str) {
+    SCRIPT_CHAT.with_borrow_mut(|chat| match chat.last_mut() {
+        Some((false, last)) => *last = text.to_string(),
+        _ => chat.push((false, text.to_string())),
+    });
+    script_chat_draw();
+}
+
+/// Lay the conversation out as bubbles, oldest at the top, and show the newest.
+fn script_chat_draw() {
     SCRIPT_PANE.with_borrow(|pane| {
         let Some(pane) = pane else { return };
-        pane.status.setStringValue(&ns(text));
-        let colour = if warning { NSColor::systemRedColor() } else { NSColor::secondaryLabelColor() };
-        pane.status.setTextColor(Some(&*colour));
+        let mtm = MainThreadMarker::new().expect("main thread");
+        const PAD_X: f64 = 9.0;
+        const PAD_Y: f64 = 6.0;
+        const EDGE: f64 = 8.0;
+        let width = CHAT_W - 18.0; // room for the scroller
+        let widest = width - 2.0 * EDGE - 26.0;
+        // Each bubble: whose, its label, and the label's size.
+        let laid: Vec<(bool, Retained<NSTextField>, NSSize)> = SCRIPT_CHAT.with_borrow(|chat| {
+            chat.iter()
+                .map(|(user, text)| {
+                    let l = label(text, 12.0, false, mtm);
+                    l.setSelectable(true);
+                    if *user {
+                        l.setTextColor(Some(&NSColor::whiteColor()));
+                    }
+                    let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(widest - 2.0 * PAD_X, 10_000.0));
+                    let size = l.cell().map(|c| c.cellSizeForBounds(bounds)).unwrap_or(NSSize::new(60.0, 16.0));
+                    (*user, l, size)
+                })
+                .collect()
+        });
+        let total: f64 = EDGE + laid.iter().map(|(_, _, size)| size.height + 2.0 * PAD_Y + EDGE).sum::<f64>();
+        let height = total.max(pane.chat.contentSize().height);
+        for old in pane.bubbles.subviews().iter() {
+            old.removeFromSuperview();
+        }
+        pane.bubbles.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
+        // The view's origin is at the bottom; `y` runs down from the top.
+        let mut y = EDGE;
+        for (user, l, size) in laid {
+            let (w, h) = (size.width.ceil() + 2.0 * PAD_X, size.height.ceil() + 2.0 * PAD_Y);
+            let x = if user { width - EDGE - w } else { EDGE };
+            let bubble = rounded_box(11.0, mtm);
+            let fill = if user { NSColor::controlAccentColor() } else { NSColor::labelColor().colorWithAlphaComponent(0.09) };
+            bubble.setFillColor(&fill);
+            bubble.setFrame(NSRect::new(NSPoint::new(x, height - y - h), NSSize::new(w, h)));
+            pane.bubbles.addSubview(&bubble);
+            l.setFrame(NSRect::new(NSPoint::new(x + PAD_X, height - y - h + PAD_Y), NSSize::new(w - 2.0 * PAD_X, h - 2.0 * PAD_Y)));
+            pane.bubbles.addSubview(&l);
+            y += h + EDGE;
+        }
+        // The newest is at the bottom, which is the view's origin.
+        pane.bubbles.scrollPoint(NSPoint::ZERO);
     });
 }
 
-/// The alias, the message and the script as they are in the editor now.
+// ---- the buttons
+
+/// The alias, the message and the script as they are on the page now.
 fn script_texts() -> Option<(String, String, String)> {
     SCRIPT_PANE.with_borrow(|pane| {
         let pane = pane.as_ref()?;
@@ -1465,10 +1538,11 @@ fn script_tool() -> (String, Vec<String>) {
     (crate::ui::display_name(&ask.default), command)
 }
 
-/// Start waiting on `work`: the buttons are off until it is done.
+/// Start waiting on `work`, saying what is going on: the buttons are off
+/// until it is done.
 fn script_begin(work: ScriptWork, saying: &str) {
     SCRIPT_WORK.set(Some(work));
-    script_say(saying, false);
+    script_chat_push(false, saying);
     SCRIPT_PANE.with_borrow(|pane| {
         for button in pane.iter().flat_map(|pane| &pane.buttons) {
             button.setEnabled(false);
@@ -1483,7 +1557,11 @@ fn script_begin(work: ScriptWork, saying: &str) {
     }
 }
 
+/// Another script was chosen: it is shown, and the conversation starts again.
 fn script_picked() {
+    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
+        return;
+    }
     SCRIPT_PANE.with_borrow(|pane| {
         let Some(pane) = pane else { return };
         let chosen = pane.picker.titleOfSelectedItem().map(|t| t.to_string()).unwrap_or_default();
@@ -1491,13 +1569,12 @@ fn script_picked() {
         let code = saved.as_ref().and_then(scripts::read).unwrap_or_default();
         pane.alias.setStringValue(&ns(saved.as_ref().map(|s| s.alias.as_str()).unwrap_or("")));
         pane.code.setString(&ns(&code));
-        pane.review.setString(&ns(""));
         pane.message.setStringValue(&ns(""));
     });
-    script_say("", false);
+    script_chat_reset();
 }
 
-/// Generate: write a script for the message, or change the one in the editor
+/// Generate: write a script for the message, or change the one on the page
 /// as the message asks. A review made of it goes along.
 fn script_generate() {
     if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
@@ -1505,37 +1582,51 @@ fn script_generate() {
     }
     let Some((_, message, code)) = script_texts() else { return };
     if message.is_empty() {
-        script_say("Type what the script should do, or what to change in it, then press Generate.", true);
+        script_chat_settle_or_push("Type what the script should do, or what to change in it, then press Generate.");
         return;
     }
-    let review = SCRIPT_PANE.with_borrow(|p| p.as_ref().map(|p| p.review.string().to_string())).unwrap_or_default();
-    let review = Some(review.trim()).filter(|r| !r.is_empty());
-    let prompt = if code.is_empty() { scripts::prompt_new(&message) } else { scripts::prompt_change(&code, review, &message) };
+    let review = SCRIPT_REVIEW.with_borrow(|r| r.clone());
+    let prompt = if code.is_empty() { scripts::prompt_new(&message) } else { scripts::prompt_change(&code, review.as_deref(), &message) };
     let (name, command) = script_tool();
+    script_chat_push(true, &message);
+    SCRIPT_PANE.with_borrow(|pane| {
+        if let Some(pane) = pane {
+            pane.message.setStringValue(&ns(""));
+        }
+    });
     match ask::start_prompt(&command, &prompt) {
         Ok(request) => {
             let doing = if code.is_empty() { "writing the script" } else { "changing the script" };
             script_begin(ScriptWork::Writing(request), &format!("{name} is {doing}…"));
         }
-        Err(error) => script_say(&format!("{name} could not be started: {error}"), true),
+        Err(error) => script_chat_push(false, &format!("{name} could not be started: {error}")),
     }
 }
 
-/// Review: have the assistant say what the script in the editor does and
-/// what could go wrong.
+/// Review: have the assistant say what the script on the page does and what
+/// could go wrong.
 fn script_review() {
     if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
         return;
     }
     let Some((_, _, code)) = script_texts() else { return };
     if code.is_empty() {
-        script_say("There is nothing to review yet. Generate a script first.", true);
+        script_chat_settle_or_push("There is nothing to review yet. Generate a script first.");
         return;
     }
     let (name, command) = script_tool();
+    script_chat_push(true, "Review the script");
     match ask::start_prompt(&command, &scripts::prompt_review(&code)) {
         Ok(request) => script_begin(ScriptWork::Reviewing(request), &format!("{name} is reviewing the script…")),
-        Err(error) => script_say(&format!("{name} could not be started: {error}"), true),
+        Err(error) => script_chat_push(false, &format!("{name} could not be started: {error}")),
+    }
+}
+
+/// A reminder from the page: said once, not stacked up by repeated clicks.
+fn script_chat_settle_or_push(text: &str) {
+    let repeated = SCRIPT_CHAT.with_borrow(|chat| chat.last().is_some_and(|(user, last)| !user && last == text));
+    if !repeated {
+        script_chat_push(false, text);
     }
 }
 
@@ -1547,11 +1638,11 @@ fn script_save() {
     }
     let Some((alias, _, code)) = script_texts() else { return };
     let Some(alias) = scripts::alias(&alias) else {
-        script_say("Give it an alias first: one word of letters, digits, - and _ (and not “script”).", true);
+        script_chat_settle_or_push("Give it an alias first: one word of letters, digits, - and _ (and not “script”).");
         return;
     };
     if code.is_empty() {
-        script_say("There is no script to save yet.", true);
+        script_chat_settle_or_push("There is no script to save yet.");
         return;
     }
     let check = scripts::check_in_background(&code);
@@ -1571,11 +1662,11 @@ fn script_delete() {
     script_fill_picker(None);
     script_picked();
     if let Some(saved) = saved {
-        script_say(&format!("Deleted {}.", saved.alias), false);
+        script_chat_push(false, &format!("Deleted {}.", saved.alias));
     }
 }
 
-/// What the Save row says about a script that compiles.
+/// What is said about a script that compiles.
 fn script_verdict(code: &str) -> String {
     let risks = scripts::risks(code);
     if risks.is_empty() { "It compiles.".to_string() } else { format!("It compiles. Note: it {}.", risks.join(", ")) }
@@ -1583,31 +1674,29 @@ fn script_verdict(code: &str) -> String {
 
 fn script_tick() {
     let late = |request: &ask::Request| (request.started.elapsed() > ask::DEADLINE).then(|| Err("no answer in time".to_string()));
-    // What to say now that the work is done, and whether it is a warning;
-    // `None` while it is still going.
-    let done: Option<(String, bool)> = match SCRIPT_WORK.take() {
-        None => Some((String::new(), false)),
+    // What to say now that the work is done; `None` while it is still going.
+    let done: Option<String> = match SCRIPT_WORK.take() {
+        None => Some(String::new()),
         Some(ScriptWork::Writing(request)) => match request.poll().or_else(|| late(&request)) {
             None => {
                 SCRIPT_WORK.set(Some(ScriptWork::Writing(request)));
                 None
             }
-            Some(Err(error)) => Some((format!("It could not be written: {error}"), true)),
+            Some(Err(error)) => Some(format!("It could not be written: {error}")),
             Some(Ok(output)) => {
                 let code = scripts::extract(&output);
                 if code.is_empty() {
-                    Some(("The assistant printed no script. Try again.".to_string(), true))
+                    Some("The assistant printed no script. Try again.".to_string())
                 } else {
                     SCRIPT_PANE.with_borrow(|pane| {
                         if let Some(pane) = pane {
                             pane.code.setString(&ns(&code));
-                            // The request is answered, and the review was of the script before.
-                            pane.message.setStringValue(&ns(""));
-                            pane.review.setString(&ns(""));
                         }
                     });
+                    // The review was of the script before.
+                    SCRIPT_REVIEW.set(None);
                     SCRIPT_WORK.set(Some(ScriptWork::Checking(scripts::check_in_background(&code))));
-                    script_say("Checking that it compiles…", false);
+                    script_chat_settle("Written. Checking that it compiles…");
                     None
                 }
             }
@@ -1617,14 +1706,10 @@ fn script_tick() {
                 SCRIPT_WORK.set(Some(ScriptWork::Reviewing(request)));
                 None
             }
-            Some(Err(error)) => Some((format!("It could not be reviewed: {error}"), true)),
+            Some(Err(error)) => Some(format!("It could not be reviewed: {error}")),
             Some(Ok(review)) => {
-                SCRIPT_PANE.with_borrow(|pane| {
-                    if let Some(pane) = pane {
-                        pane.review.setString(&ns(&review));
-                    }
-                });
-                Some(("Reviewed. To act on it, type what to change and press Generate; the review goes along.".to_string(), false))
+                SCRIPT_REVIEW.set(Some(review.clone()));
+                Some(review)
             }
         },
         Some(ScriptWork::Checking(check)) => match check.try_recv() {
@@ -1632,11 +1717,11 @@ fn script_tick() {
                 SCRIPT_WORK.set(Some(ScriptWork::Checking(check)));
                 None
             }
-            Err(_) => Some(("It could not be checked.".to_string(), true)),
-            Ok(Err(error)) => Some((format!("It does not compile yet ({error}). Type a fix and press Generate."), true)),
+            Err(_) => Some("The script is on the right, but it could not be checked.".to_string()),
+            Ok(Err(error)) => Some(format!("The script is on the right, but it does not compile yet ({error}). Tell me what to fix.")),
             Ok(Ok(())) => {
                 let code = script_texts().map(|(_, _, code)| code).unwrap_or_default();
-                Some((format!("{} Review it, then give it an alias and save it.", script_verdict(&code)), false))
+                Some(format!("The script is on the right. {} Ask for changes here, or review it; then give it an alias and save it.", script_verdict(&code)))
             }
         },
         Some(ScriptWork::Saving { alias, code, check }) => match check.try_recv() {
@@ -1644,19 +1729,19 @@ fn script_tick() {
                 SCRIPT_WORK.set(Some(ScriptWork::Saving { alias, code, check }));
                 None
             }
-            Err(_) => Some(("It could not be checked, so it was not saved.".to_string(), true)),
-            Ok(Err(error)) => Some((format!("Not saved: it does not compile ({error}).") , true)),
+            Err(_) => Some("It could not be checked, so it was not saved.".to_string()),
+            Ok(Err(error)) => Some(format!("Not saved: it does not compile ({error}).")),
             Ok(Ok(())) => match scripts::save(&alias, &code) {
                 Ok(_) => {
                     event_log(&format!("script {alias}: saved"));
                     script_fill_picker(Some(&alias));
-                    Some((format!("Saved. Type {alias} in the launcher to run it. {}", script_verdict(&code)), false))
+                    Some(format!("Saved. Type {alias} in the launcher to run it."))
                 }
-                Err(error) => Some((format!("Not saved: {error}"), true)),
+                Err(error) => Some(format!("Not saved: {error}")),
             },
         },
     };
-    let Some((text, warning)) = done else { return };
+    let Some(text) = done else { return };
     if let Some(timer) = SCRIPT_TIMER.take() {
         timer.invalidate();
     }
@@ -1666,7 +1751,7 @@ fn script_tick() {
         }
     });
     if !text.is_empty() {
-        script_say(&text, warning);
+        script_chat_settle(&text);
     }
 }
 
@@ -2049,11 +2134,14 @@ pub fn snapshot(controller: &Controller, dir: &str) {
         SCRIPT_PANE.with_borrow(|pane| {
             let Some(pane) = pane else { return };
             pane.alias.setStringValue(&ns("quitall"));
-            pane.message.setStringValue(&ns("also leave Terminal open"));
-            pane.code.setString(&ns("tell application \"System Events\"\n\tset openApps to name of every application process whose background only is false\nend tell\nrepeat with appName in openApps\n\tif appName is not in {\"Finder\"} then\n\t\ttell application appName to quit\n\tend if\nend repeat"));
-            pane.review.setString(&ns("Lists every app with a window, then asks each one except Finder to quit.\nControls: System Events, and every open app.\nApps with unsaved documents will ask before closing; nothing is deleted.\nSAFE TO RUN"));
+            pane.code.setString(&ns("tell application \"System Events\"\n\tset openApps to name of every application process whose background only is false\nend tell\nrepeat with appName in openApps\n\tif appName is not in {\"Finder\", \"Terminal\"} then\n\t\ttell application appName to quit\n\tend if\nend repeat"));
         });
-        script_say("It compiles. Review it, then give it an alias and save it.", false);
+        script_chat_push(true, "quit every app except Finder");
+        script_chat_push(false, "The script is on the right. It compiles. Ask for changes here, or review it; then give it an alias and save it.");
+        script_chat_push(true, "also leave Terminal open");
+        script_chat_push(false, "The script is on the right. It compiles. Ask for changes here, or review it; then give it an alias and save it.");
+        script_chat_push(true, "Review the script");
+        script_chat_push(false, "Lists every app with a window, then asks each one except Finder and Terminal to quit.\nControls: System Events, and every open app.\nApps with unsaved documents will ask before closing; nothing is deleted.\nSAFE TO RUN");
     }
     for ((host, _), name) in hosts.iter().zip(["general", "appearance", "plugins", "advanced"]) {
         save_png(host, &format!("settings-{name}.png"));
