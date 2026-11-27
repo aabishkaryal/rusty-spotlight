@@ -1488,7 +1488,28 @@ impl Controller {
                 };
                 (place, row)
             });
-            let mut placed: Vec<(u8, Row)> = apps.chain(self.setting_rows(query)).collect();
+            // A script whose alias starts with what was typed stands with
+            // the apps whose names do; one found by what it does, with the
+            // loose matches.
+            let scripts = if query.trim().chars().count() >= 2 && s.plugins.borrow().on("scripts") {
+                let typed = query.trim().to_lowercase();
+                self.saved_scripts()
+                    .into_iter()
+                    .filter_map(|saved| {
+                        let place = if saved.alias.starts_with(&typed) {
+                            2
+                        } else if scripts::described_by(&saved, &typed) {
+                            4
+                        } else {
+                            return None;
+                        };
+                        Some((place, script_row(saved, "")))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut placed: Vec<(u8, Row)> = apps.chain(self.setting_rows(query)).chain(scripts).collect();
             // Stable: apps keep their order, settings theirs.
             placed.sort_by_key(|(place, _)| *place);
             placed.into_iter().map(|(_, row)| row).collect()
@@ -1535,14 +1556,14 @@ impl Controller {
         } else {
             self.cancel_files();
         }
-        // A saved script's alias, typed in full, runs it; the start of one lists it last.
+        // A saved script's alias typed in full, alone or with words after
+        // it, is that script: it leads, and is not listed a second time.
         if trimmed.chars().count() >= 2 && s.plugins.borrow().on("scripts") {
-            let typed = trimmed.to_lowercase();
             for saved in self.saved_scripts() {
                 if let Some(argument) = scripts::invocation(&saved.alias, trimmed) {
-                    rows.insert(0, script_row(saved, argument));
-                } else if saved.alias.starts_with(&typed) && rows.len() < MAX_ROWS {
-                    rows.push(script_row(saved, ""));
+                    let row = script_row(saved, argument);
+                    rows.retain(|other| other.id != row.id);
+                    rows.insert(0, row);
                 }
             }
         }
@@ -2773,8 +2794,11 @@ fn file_row(hit: &files::Hit) -> Row {
 }
 
 /// Keep the list inside the fixed window.
+/// A saved script as a row: its alias, and under it what it does, or what
+/// it is about to be run with.
 fn script_row(saved: scripts::Saved, argument: &str) -> Row {
-    let subtitle = if argument.is_empty() { "Script".to_string() } else { format!("Script · with “{argument}”") };
+    let does = if saved.description.is_empty() { "Script" } else { saved.description.as_str() };
+    let subtitle = if argument.is_empty() { does.to_string() } else { format!("With “{argument}” · {does}") };
     Row {
         id: format!("script:{}", saved.alias),
         title: saved.alias.clone(),

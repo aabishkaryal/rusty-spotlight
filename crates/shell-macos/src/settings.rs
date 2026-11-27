@@ -1410,7 +1410,7 @@ enum ScriptWork {
 }
 
 const CHAT_W: f64 = 272.0;
-const CHAT_HELLO: &str = "Say what the script should do. After that, each message changes the script, or replaces it if you ask for something else. Ask for a review to hear what it does and what could go wrong.";
+const CHAT_HELLO: &str = "Say what the script should do. After that, each message changes the script, or replaces it if you ask for something else. Ask for a review to hear what it does and what could go wrong.\n\nThe script’s first line, a comment, is what the launcher shows under its alias.";
 
 /// A bordered, scrolling text area in plain text.
 fn text_area(editable: bool, mono: bool, mtm: MainThreadMarker) -> (Retained<NSScrollView>, Retained<NSTextView>) {
@@ -1632,11 +1632,8 @@ fn script_show_index() {
             let name = label(&script.alias, 13.0, false, mtm);
             name.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold })));
             put(&name, EDGE + 46.0, top + 8.0, width - 2.0 * EDGE - 110.0, 18.0);
-            // Its first line says what it is, as far as one line can.
-            let code = scripts::read(script).unwrap_or_default();
-            let first = code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
-            let summary = label(first, 11.0, true, mtm);
-            summary.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(10.5, unsafe { objc2_app_kit::NSFontWeightRegular })));
+            // What it does, as the launcher shows it too.
+            let summary = label(&script.description, 11.0, true, mtm);
             summary.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
             summary.setMaximumNumberOfLines(1);
             put(&summary, EDGE + 46.0, top + 28.0, width - 2.0 * EDGE - 110.0, 15.0);
@@ -1929,7 +1926,8 @@ fn script_tick() {
                     if let Some(old) = SCRIPT_OPEN.take().filter(|old| old.alias != alias) {
                         scripts::delete(&old);
                     }
-                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path }));
+                    let description = scripts::description(&code);
+                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description }));
                     saved_now = true;
                     Some(String::new())
                 }

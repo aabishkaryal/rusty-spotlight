@@ -30,6 +30,8 @@ pub fn keyword(query: &str) -> Option<&str> {
 pub struct Saved {
     pub alias: String,
     pub path: PathBuf,
+    /// What it does, in a line: shown under the alias wherever it is listed.
+    pub description: String,
 }
 
 pub fn folder() -> Option<PathBuf> {
@@ -50,11 +52,39 @@ fn list_in(folder: &Path) -> Vec<Saved> {
         .filter(|p| p.extension().is_some_and(|e| e == EXTENSION))
         .filter_map(|path| {
             let alias = alias(path.file_stem()?.to_str()?)?;
-            Some(Saved { alias, path })
+            let description = std::fs::read_to_string(&path).map(|code| description(&code)).unwrap_or_default();
+            Some(Saved { alias, path, description })
         })
         .collect();
     saved.sort_by(|a, b| a.alias.cmp(&b.alias));
     saved
+}
+
+/// What a script does, in a line: its opening comment (`-- Opens the
+/// payments panel`), which is where the assistant is asked to say it. A
+/// script without one is described by its first line that does something.
+pub fn description(code: &str) -> String {
+    let mut lines = code.lines().map(str::trim).filter(|l| !l.is_empty());
+    let first = lines.clone().next().unwrap_or("");
+    if let Some(comment) = first.strip_prefix("--").or_else(|| first.strip_prefix('#')) {
+        let comment = comment.trim_start_matches(['-', '#', '!']).trim();
+        if !comment.is_empty() {
+            return comment.to_string();
+        }
+    }
+    let scaffolding = |l: &str| {
+        let l = l.to_lowercase();
+        l.starts_with("--") || l.starts_with('#') || l.starts_with("on run") || l.starts_with("use ") || l.starts_with("end")
+    };
+    lines.find(|l| !scaffolding(l)).unwrap_or(first).to_string()
+}
+
+/// Whether `saved` is one the typed words ask for by what it does: every
+/// word, three letters or more, is in its description.
+pub fn described_by(saved: &Saved, typed: &str) -> bool {
+    let description = saved.description.to_lowercase();
+    let mut words = typed.split_whitespace().peekable();
+    words.peek().is_some() && words.all(|word| word.chars().count() >= 3 && description.contains(&word.to_lowercase()))
 }
 
 /// An alias as it is stored: one lower-case word of letters, digits, `-` and
@@ -103,7 +133,10 @@ keyboard launcher. The script will be saved there under an alias: one lower-case
 (for example quitall). Typing the alias in the launcher and pressing Return runs the script with osascript; \
 anything typed after the alias is passed to `on run argv` as one string, item 1 of argv, and there is no item \
 when nothing was typed. So a script that needs a name or a value takes it from argv rather than asking in a \
-dialog. Script Editor, exporting an app, and the Dock are not involved; never suggest them. If asked what to \
+dialog. The launcher lists the script by its alias with one line under it saying what it does, and that line is \
+the script's first line: a comment such as `-- Opens the payments panel`, plain words, at most 60 characters, \
+no alias in it. Every script you write starts with that comment; to change what the list shows, change it. \
+Script Editor, exporting an app, and the Dock are not involved; never suggest them. If asked what to \
 call it, suggest an alias of that form. Answer their newest message in one of two ways.\n\
 1. If it asks for a script, or for a fix or change to the current one, reply with the whole script inside one \
 fenced block that starts with ```applescript, and at most two plain sentences before it saying what you did. \
@@ -287,6 +320,22 @@ mod tests {
     }
 
     #[test]
+    fn a_script_is_described_by_its_opening_comment() {
+        assert_eq!(description("-- Opens the payments panel\nopen location \"http://x\""), "Opens the payments panel");
+        assert_eq!(description("\n#!/usr/bin/osascript\nreturn 1"), "/usr/bin/osascript");
+        // With no comment, the first line that does something.
+        assert_eq!(description("on run argv\n\topen location \"http://x/\"\nend run"), "open location \"http://x/\"");
+        assert_eq!(description("--\nuse scripting additions\nreturn 1"), "return 1");
+        assert_eq!(description(""), "");
+        let saved = Saved { alias: "ecipayments".into(), path: PathBuf::new(), description: "Opens the payments panel".into() };
+        assert!(described_by(&saved, "payments"));
+        assert!(described_by(&saved, "PANEL pay"));
+        assert!(!described_by(&saved, "pa"));
+        assert!(!described_by(&saved, "payments chrome"));
+        assert!(!described_by(&saved, ""));
+    }
+
+    #[test]
     fn words_after_an_alias_are_its_argument() {
         assert_eq!(invocation("quitapp", "quitapp"), Some(""));
         assert_eq!(invocation("quitapp", " QuitApp  Google Chrome "), Some("Google Chrome"));
@@ -317,6 +366,7 @@ mod tests {
         let saved = list_in(&folder);
         assert_eq!(saved.iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["alpha", "quitall"]);
         assert_eq!(saved[1].path, path);
+        assert_eq!(saved[1].description, "return 1");
         assert_eq!(read(&saved[1]).as_deref(), Some("return 1"));
         delete(&saved[0]);
         assert_eq!(list_in(&folder).len(), 1);
