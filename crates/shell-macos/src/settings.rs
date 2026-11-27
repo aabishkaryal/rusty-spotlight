@@ -21,12 +21,13 @@ use objc2_app_kit::{
     NSFontWeightMedium, NSImage, NSImageSymbolConfiguration, NSImageView,
     NSMenu, NSMenuItem, NSPopUpButton, NSScrollView, NSSlider, NSStatusBar, NSSwitch, NSStatusItem,
     NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTableColumn, NSTableView,
-    NSTableViewDataSource, NSTextAlignment, NSTextField, NSVariableStatusItemLength, NSView, NSViewController,
+    NSTableViewDataSource, NSTextAlignment, NSTextField, NSTextView, NSVariableStatusItemLength, NSView, NSViewController,
     NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
 };
-use objc2_foundation::{NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSURL};
+use objc2_foundation::{NSInteger, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString, NSTimer, NSURL};
 
 use crate::config;
+use crate::{ask, scripts};
 use crate::hotkey::Mode;
 use crate::theme;
 use crate::ui::{Controller, event_log};
@@ -89,6 +90,11 @@ thread_local! {
     static RECORDING: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     /// The plugin whose shortcut is being recorded; `None` for the launcher's.
     static RECORD_MODE: Cell<Option<Mode>> = const { Cell::new(None) };
+    /// The Scripts page's editor, what the assistant is doing for it, and the
+    /// timer that waits for that.
+    static SCRIPT_PANE: RefCell<Option<ScriptPane>> = const { RefCell::new(None) };
+    static SCRIPT_WORK: RefCell<Option<ScriptWork>> = const { RefCell::new(None) };
+    static SCRIPT_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
     /// Set while controls are being filled in, so their actions do not save.
     static SYNCING: Cell<bool> = const { Cell::new(false) };
 }
@@ -386,6 +392,36 @@ define_class!(
         #[unsafe(method(pluginRowClicked:))]
         fn plugin_row_clicked(&self, sender: &NSButton) {
             select_plugin(sender.tag());
+        }
+
+        #[unsafe(method(scriptPicked:))]
+        fn script_picked(&self, _sender: Option<&AnyObject>) {
+            script_picked();
+        }
+
+        #[unsafe(method(scriptGenerate:))]
+        fn script_generate(&self, _sender: Option<&AnyObject>) {
+            script_generate();
+        }
+
+        #[unsafe(method(scriptReview:))]
+        fn script_review(&self, _sender: Option<&AnyObject>) {
+            script_review();
+        }
+
+        #[unsafe(method(scriptSave:))]
+        fn script_save(&self, _sender: Option<&AnyObject>) {
+            script_save();
+        }
+
+        #[unsafe(method(scriptDelete:))]
+        fn script_delete(&self, _sender: Option<&AnyObject>) {
+            script_delete();
+        }
+
+        #[unsafe(method(scriptTick:))]
+        fn script_tick(&self, _timer: Option<&AnyObject>) {
+            script_tick();
         }
 
         #[unsafe(method(openConfigFile:))]
@@ -1077,7 +1113,7 @@ fn appearance(mtm: MainThreadMarker) -> Retained<NSViewController> {
 const SIDEBAR_W: f64 = 196.0;
 const PANE_W: f64 = 524.0;
 const PANE_LABEL_W: f64 = 104.0;
-const PLUGINS_H: f64 = 400.0;
+const PLUGINS_H: f64 = 440.0;
 const ROW_H: f64 = 32.0;
 
 /// How long clipboard history keeps unpinned items: (menu title, keep_days).
@@ -1266,6 +1302,7 @@ fn plugin_pane(index: usize, meta: &crate::plugins::Meta, mtm: MainThreadMarker)
                 c.brew_note = Some(brew_note);
             });
         }
+        "scripts" => script_pane(&mut f, mtm),
         _ => {
             let none = label("This plugin has no settings.", 12.0, true, mtm);
             none.setAlignment(NSTextAlignment::Center);
@@ -1273,6 +1310,345 @@ fn plugin_pane(index: usize, meta: &crate::plugins::Meta, mtm: MainThreadMarker)
         }
     }
     f
+}
+
+// ---------------------------------------------------------------- scripts page
+
+/// The editor on the Scripts page: a script, its alias, a message for the
+/// assistant, and the two buttons, Generate and Review.
+struct ScriptPane {
+    picker: Retained<NSPopUpButton>,
+    alias: Retained<NSTextField>,
+    message: Retained<NSTextField>,
+    code: Retained<NSTextView>,
+    review: Retained<NSTextView>,
+    status: Retained<NSTextField>,
+    buttons: [Retained<NSButton>; 4],
+}
+
+/// What the page is waiting for. One thing at a time.
+enum ScriptWork {
+    Writing(ask::Request),
+    Reviewing(ask::Request),
+    /// Compiling what the assistant wrote, to say whether it compiles.
+    Checking(std::sync::mpsc::Receiver<Result<(), String>>),
+    /// Compiling before a save: only a script that compiles is kept.
+    Saving { alias: String, code: String, check: std::sync::mpsc::Receiver<Result<(), String>> },
+}
+
+const NEW_SCRIPT: &str = "New Script";
+
+/// A bordered, scrolling text area in plain text.
+fn text_area(editable: bool, mono: bool, mtm: MainThreadMarker) -> (Retained<NSScrollView>, Retained<NSTextView>) {
+    let scroll = NSTextView::scrollableTextView(mtm);
+    scroll.setBorderType(NSBorderType::BezelBorder);
+    let view = scroll.documentView().and_then(|v| v.downcast::<NSTextView>().ok()).expect("a text view");
+    view.setEditable(editable);
+    view.setRichText(false);
+    view.setTextContainerInset(NSSize::new(3.0, 5.0));
+    let font = if mono {
+        NSFont::monospacedSystemFontOfSize_weight(11.5, unsafe { objc2_app_kit::NSFontWeightRegular })
+    } else {
+        NSFont::systemFontOfSize(12.0)
+    };
+    view.setFont(Some(&font));
+    // Curly quotes and long dashes would break a script.
+    view.setAutomaticQuoteSubstitutionEnabled(false);
+    view.setAutomaticDashSubstitutionEnabled(false);
+    view.setAutomaticTextReplacementEnabled(false);
+    view.setAutomaticSpellingCorrectionEnabled(false);
+    (scroll, view)
+}
+
+fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
+    let (x, w) = (28.0, PANE_W - 56.0);
+    let field = |placeholder: &str| {
+        let field = NSTextField::textFieldWithString(&ns(""), mtm);
+        field.setPlaceholderString(Some(&ns(placeholder)));
+        field
+    };
+
+    // Which script, its alias, and keeping or deleting it.
+    let picker = popup(&[NEW_SCRIPT], sel!(scriptPicked:), mtm);
+    f.place(&picker, x - 2.0, f.y, 150.0, 26.0);
+    let alias = field("alias, e.g. quitall");
+    f.place(&alias, x + 156.0, f.y + 2.0, 150.0, 22.0);
+    let save = button("Save", sel!(scriptSave:), mtm);
+    f.place(&save, x + w - 144.0, f.y - 2.0, 70.0, 30.0);
+    let delete = button("Delete", sel!(scriptDelete:), mtm);
+    f.place(&delete, x + w - 74.0, f.y - 2.0, 76.0, 30.0);
+    f.y += 34.0;
+
+    // What to ask, and the two buttons.
+    let message = field("What should it do? Or what to change in it");
+    f.place(&message, x, f.y + 2.0, w - 184.0, 22.0);
+    let generate = button("Generate", sel!(scriptGenerate:), mtm);
+    f.place(&generate, x + w - 178.0, f.y - 2.0, 94.0, 30.0);
+    let review_button = button("Review", sel!(scriptReview:), mtm);
+    f.place(&review_button, x + w - 84.0, f.y - 2.0, 86.0, 30.0);
+    f.y += 34.0;
+
+    let (scroll, code) = text_area(true, true, mtm);
+    f.place(&scroll, x, f.y, w, 120.0);
+    f.y += 125.0;
+    let status = label("Generate writes the script, and afterwards changes it as you ask. Nothing runs until you save it and type its alias.", 11.0, true, mtm);
+    status.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+    status.setMaximumNumberOfLines(2);
+    f.place(&status, x, f.y, w, 28.0);
+    f.y += 32.0;
+    let (scroll, review) = text_area(false, false, mtm);
+    f.place(&scroll, x, f.y, w, 76.0);
+    f.y += 76.0;
+
+    SCRIPT_PANE.set(Some(ScriptPane { picker, alias, message, code, review, status, buttons: [generate, review_button, save, delete] }));
+    script_fill_picker(None);
+}
+
+/// List the saved scripts in the menu and choose `alias`, or New Script.
+fn script_fill_picker(alias: Option<&str>) {
+    SCRIPT_PANE.with_borrow(|pane| {
+        let Some(pane) = pane else { return };
+        pane.picker.removeAllItems();
+        pane.picker.addItemWithTitle(&ns(NEW_SCRIPT));
+        for saved in scripts::list() {
+            pane.picker.addItemWithTitle(&ns(&saved.alias));
+        }
+        match alias {
+            Some(alias) => pane.picker.selectItemWithTitle(&ns(alias)),
+            None => pane.picker.selectItemAtIndex(0),
+        }
+    });
+}
+
+/// Say something under the editor; `warning` in red.
+fn script_say(text: &str, warning: bool) {
+    SCRIPT_PANE.with_borrow(|pane| {
+        let Some(pane) = pane else { return };
+        pane.status.setStringValue(&ns(text));
+        let colour = if warning { NSColor::systemRedColor() } else { NSColor::secondaryLabelColor() };
+        pane.status.setTextColor(Some(&*colour));
+    });
+}
+
+/// The alias, the message and the script as they are in the editor now.
+fn script_texts() -> Option<(String, String, String)> {
+    SCRIPT_PANE.with_borrow(|pane| {
+        let pane = pane.as_ref()?;
+        let code = pane.code.string().to_string();
+        Some((pane.alias.stringValue().to_string(), pane.message.stringValue().to_string().trim().to_string(), code.trim().to_string()))
+    })
+}
+
+/// The assistant that writes and reviews: Ask's default.
+fn script_tool() -> (String, Vec<String>) {
+    let ask = config::load(None).config.ask;
+    let command = ask.tools.get(&ask.default).cloned().unwrap_or_default();
+    (crate::ui::display_name(&ask.default), command)
+}
+
+/// Start waiting on `work`: the buttons are off until it is done.
+fn script_begin(work: ScriptWork, saying: &str) {
+    SCRIPT_WORK.set(Some(work));
+    script_say(saying, false);
+    SCRIPT_PANE.with_borrow(|pane| {
+        for button in pane.iter().flat_map(|pane| &pane.buttons) {
+            button.setEnabled(false);
+        }
+    });
+    if SCRIPT_TIMER.with_borrow(|t| t.is_none()) {
+        let t = target();
+        let timer = unsafe {
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.15, &t, sel!(scriptTick:), None, true)
+        };
+        SCRIPT_TIMER.set(Some(timer));
+    }
+}
+
+fn script_picked() {
+    SCRIPT_PANE.with_borrow(|pane| {
+        let Some(pane) = pane else { return };
+        let chosen = pane.picker.titleOfSelectedItem().map(|t| t.to_string()).unwrap_or_default();
+        let saved = scripts::list().into_iter().find(|s| s.alias == chosen);
+        let code = saved.as_ref().and_then(scripts::read).unwrap_or_default();
+        pane.alias.setStringValue(&ns(saved.as_ref().map(|s| s.alias.as_str()).unwrap_or("")));
+        pane.code.setString(&ns(&code));
+        pane.review.setString(&ns(""));
+        pane.message.setStringValue(&ns(""));
+    });
+    script_say("", false);
+}
+
+/// Generate: write a script for the message, or change the one in the editor
+/// as the message asks. A review made of it goes along.
+fn script_generate() {
+    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
+        return;
+    }
+    let Some((_, message, code)) = script_texts() else { return };
+    if message.is_empty() {
+        script_say("Type what the script should do, or what to change in it, then press Generate.", true);
+        return;
+    }
+    let review = SCRIPT_PANE.with_borrow(|p| p.as_ref().map(|p| p.review.string().to_string())).unwrap_or_default();
+    let review = Some(review.trim()).filter(|r| !r.is_empty());
+    let prompt = if code.is_empty() { scripts::prompt_new(&message) } else { scripts::prompt_change(&code, review, &message) };
+    let (name, command) = script_tool();
+    match ask::start_prompt(&command, &prompt) {
+        Ok(request) => {
+            let doing = if code.is_empty() { "writing the script" } else { "changing the script" };
+            script_begin(ScriptWork::Writing(request), &format!("{name} is {doing}…"));
+        }
+        Err(error) => script_say(&format!("{name} could not be started: {error}"), true),
+    }
+}
+
+/// Review: have the assistant say what the script in the editor does and
+/// what could go wrong.
+fn script_review() {
+    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
+        return;
+    }
+    let Some((_, _, code)) = script_texts() else { return };
+    if code.is_empty() {
+        script_say("There is nothing to review yet. Generate a script first.", true);
+        return;
+    }
+    let (name, command) = script_tool();
+    match ask::start_prompt(&command, &scripts::prompt_review(&code)) {
+        Ok(request) => script_begin(ScriptWork::Reviewing(request), &format!("{name} is reviewing the script…")),
+        Err(error) => script_say(&format!("{name} could not be started: {error}"), true),
+    }
+}
+
+/// Save: the script is compiled first, without being run, and kept only if
+/// it compiles.
+fn script_save() {
+    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
+        return;
+    }
+    let Some((alias, _, code)) = script_texts() else { return };
+    let Some(alias) = scripts::alias(&alias) else {
+        script_say("Give it an alias first: one word of letters, digits, - and _ (and not “script”).", true);
+        return;
+    };
+    if code.is_empty() {
+        script_say("There is no script to save yet.", true);
+        return;
+    }
+    let check = scripts::check_in_background(&code);
+    script_begin(ScriptWork::Saving { alias, code, check }, "Checking that it compiles…");
+}
+
+fn script_delete() {
+    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
+        return;
+    }
+    let chosen = SCRIPT_PANE.with_borrow(|p| p.as_ref().and_then(|p| p.picker.titleOfSelectedItem()).map(|t| t.to_string()));
+    let saved = scripts::list().into_iter().find(|s| Some(&s.alias) == chosen.as_ref());
+    if let Some(saved) = &saved {
+        scripts::delete(saved);
+        event_log(&format!("script {}: deleted", saved.alias));
+    }
+    script_fill_picker(None);
+    script_picked();
+    if let Some(saved) = saved {
+        script_say(&format!("Deleted {}.", saved.alias), false);
+    }
+}
+
+/// What the Save row says about a script that compiles.
+fn script_verdict(code: &str) -> String {
+    let risks = scripts::risks(code);
+    if risks.is_empty() { "It compiles.".to_string() } else { format!("It compiles. Note: it {}.", risks.join(", ")) }
+}
+
+fn script_tick() {
+    let late = |request: &ask::Request| (request.started.elapsed() > ask::DEADLINE).then(|| Err("no answer in time".to_string()));
+    // What to say now that the work is done, and whether it is a warning;
+    // `None` while it is still going.
+    let done: Option<(String, bool)> = match SCRIPT_WORK.take() {
+        None => Some((String::new(), false)),
+        Some(ScriptWork::Writing(request)) => match request.poll().or_else(|| late(&request)) {
+            None => {
+                SCRIPT_WORK.set(Some(ScriptWork::Writing(request)));
+                None
+            }
+            Some(Err(error)) => Some((format!("It could not be written: {error}"), true)),
+            Some(Ok(output)) => {
+                let code = scripts::extract(&output);
+                if code.is_empty() {
+                    Some(("The assistant printed no script. Try again.".to_string(), true))
+                } else {
+                    SCRIPT_PANE.with_borrow(|pane| {
+                        if let Some(pane) = pane {
+                            pane.code.setString(&ns(&code));
+                            // The request is answered, and the review was of the script before.
+                            pane.message.setStringValue(&ns(""));
+                            pane.review.setString(&ns(""));
+                        }
+                    });
+                    SCRIPT_WORK.set(Some(ScriptWork::Checking(scripts::check_in_background(&code))));
+                    script_say("Checking that it compiles…", false);
+                    None
+                }
+            }
+        },
+        Some(ScriptWork::Reviewing(request)) => match request.poll().or_else(|| late(&request)) {
+            None => {
+                SCRIPT_WORK.set(Some(ScriptWork::Reviewing(request)));
+                None
+            }
+            Some(Err(error)) => Some((format!("It could not be reviewed: {error}"), true)),
+            Some(Ok(review)) => {
+                SCRIPT_PANE.with_borrow(|pane| {
+                    if let Some(pane) = pane {
+                        pane.review.setString(&ns(&review));
+                    }
+                });
+                Some(("Reviewed. To act on it, type what to change and press Generate; the review goes along.".to_string(), false))
+            }
+        },
+        Some(ScriptWork::Checking(check)) => match check.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                SCRIPT_WORK.set(Some(ScriptWork::Checking(check)));
+                None
+            }
+            Err(_) => Some(("It could not be checked.".to_string(), true)),
+            Ok(Err(error)) => Some((format!("It does not compile yet ({error}). Type a fix and press Generate."), true)),
+            Ok(Ok(())) => {
+                let code = script_texts().map(|(_, _, code)| code).unwrap_or_default();
+                Some((format!("{} Review it, then give it an alias and save it.", script_verdict(&code)), false))
+            }
+        },
+        Some(ScriptWork::Saving { alias, code, check }) => match check.try_recv() {
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                SCRIPT_WORK.set(Some(ScriptWork::Saving { alias, code, check }));
+                None
+            }
+            Err(_) => Some(("It could not be checked, so it was not saved.".to_string(), true)),
+            Ok(Err(error)) => Some((format!("Not saved: it does not compile ({error}).") , true)),
+            Ok(Ok(())) => match scripts::save(&alias, &code) {
+                Ok(_) => {
+                    event_log(&format!("script {alias}: saved"));
+                    script_fill_picker(Some(&alias));
+                    Some((format!("Saved. Type {alias} in the launcher to run it. {}", script_verdict(&code)), false))
+                }
+                Err(error) => Some((format!("Not saved: {error}"), true)),
+            },
+        },
+    };
+    let Some((text, warning)) = done else { return };
+    if let Some(timer) = SCRIPT_TIMER.take() {
+        timer.invalidate();
+    }
+    SCRIPT_PANE.with_borrow(|pane| {
+        for button in pane.iter().flat_map(|pane| &pane.buttons) {
+            button.setEnabled(true);
+        }
+    });
+    if !text.is_empty() {
+        script_say(&text, warning);
+    }
 }
 
 /// The plugins down the left; the selected one's page beside them.

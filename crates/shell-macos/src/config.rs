@@ -198,11 +198,11 @@ grok = ["grok", "-p", "{question}", "--no-subagents"]
 # keep_days = 30
 # ignore_apps = ["com.apple.Passwords", "com.apple.keychainaccess"]
 
-# Scripts: "script quit every app except Finder" has the default assistant
-# under [ask] write an AppleScript. Generate writes it, and afterwards changes
-# it as you ask; Review has the assistant say what it does and what could go
-# wrong. "script save quitall" keeps it in ~/.config/rusty-spotlight/scripts,
-# and typing quitall then runs it. Nothing is run before you save it.
+# Scripts: AppleScripts kept under an alias; typing the alias runs one, and
+# "script" lists them. They are written in Settings > Plugins > Scripts, where
+# Generate has the default assistant under [ask] write or change the script
+# and Review has it say what the script does and what could go wrong. They
+# are files in ~/.config/rusty-spotlight/scripts, one per alias.
 # [plugins.scripts]
 # enabled = true
 "##;

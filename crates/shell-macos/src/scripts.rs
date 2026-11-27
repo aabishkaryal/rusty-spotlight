@@ -1,14 +1,14 @@
 //! Scripts: AppleScripts kept under an alias, and written with the help of an
 //! assistant tool that is already installed (the ones Ask uses).
 //!
-//! `script quit every app except Finder` offers two things, always: Generate,
-//! which has the assistant write the script, and Review, which has it read
-//! the script back and say what it does and what could go wrong. Whatever is
-//! typed after a script exists changes that script, or replaces it if it
-//! asks for something else. A script is only ever run after it was saved
-//! under an alias by the user; nothing an assistant prints is run as it
-//! arrives. Saved scripts are files in `~/.config/rusty-spotlight/scripts`,
-//! one per alias, and typing the alias runs the file with `osascript`.
+//! They are made in Settings › Plugins › Scripts, which has two buttons:
+//! Generate has the assistant write the script, or change the one in the
+//! editor as the message asks (mended where it is, or written again when the
+//! message asks for something else); Review has it read the script back and
+//! say what it does and what could go wrong. Nothing an assistant prints is
+//! run as it arrives: a script is compiled, never run, before it is saved.
+//! Saved scripts are files in `~/.config/rusty-spotlight/scripts`, one per
+//! alias, and typing the alias in the launcher runs the file with `osascript`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,25 +18,11 @@ use std::time::{Duration, Instant};
 pub const KEYWORD: &str = "script";
 const EXTENSION: &str = "applescript";
 
-/// What follows the keyword.
-#[derive(Debug, PartialEq)]
-pub enum Typed<'a> {
-    /// What the script should do, or how the current one should change. May be empty.
-    Message(&'a str),
-    /// `script save <alias>`: the alias to keep the current script under. May be empty.
-    Save(&'a str),
-}
-
-/// `script …`, if the query is addressed to this plugin.
-pub fn keyword(query: &str) -> Option<Typed<'_>> {
+/// `script …`: what follows the keyword, to list the saved scripts by.
+pub fn keyword(query: &str) -> Option<&str> {
     let text = query.trim();
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    if !word.eq_ignore_ascii_case(KEYWORD) {
-        return None;
-    }
-    let rest = rest.trim();
-    let (first, after) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-    Some(if first.eq_ignore_ascii_case("save") { Typed::Save(after.trim()) } else { Typed::Message(rest) })
+    word.eq_ignore_ascii_case(KEYWORD).then(|| rest.trim())
 }
 
 // ---------------------------------------------------------------- saved scripts
@@ -264,13 +250,9 @@ mod tests {
 
     #[test]
     fn the_keyword_and_what_follows() {
-        assert_eq!(keyword("script"), Some(Typed::Message("")));
-        assert_eq!(keyword("Script  quit all apps "), Some(Typed::Message("quit all apps")));
-        assert_eq!(keyword("script save quitall"), Some(Typed::Save("quitall")));
-        assert_eq!(keyword("script save"), Some(Typed::Save("")));
-        assert_eq!(keyword("script saved windows"), Some(Typed::Message("saved windows")));
+        assert_eq!(keyword("script"), Some(""));
+        assert_eq!(keyword("Script  quit "), Some("quit"));
         assert_eq!(keyword("scripts"), None);
-        assert_eq!(keyword("script editor").is_some(), true);
         assert_eq!(keyword("terminal"), None);
     }
 

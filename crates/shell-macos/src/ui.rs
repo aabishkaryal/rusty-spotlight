@@ -288,27 +288,12 @@ enum Kind {
     Brew { token: String, cask: bool, installed: bool, homepage: String },
     /// A System Settings pane or section. Return opens it.
     Setting { url: String, icon: String },
-    /// A row of the Scripts plugin.
-    Script(ScriptRow),
+    /// A saved script. Return runs it.
+    Script(scripts::Saved),
     /// A line of explanation. Return does nothing.
     Hint,
     /// One of the selected row's actions, listed by Command-K (FR-40).
     Action { act: Act, symbol: &'static str },
-}
-
-/// The Scripts plugin's rows. Generate and Review are always both there.
-#[derive(Clone)]
-enum ScriptRow {
-    /// Have the assistant write the script, or change the one there is as
-    /// `message` asks.
-    Generate { message: String },
-    /// Have the assistant review the script; with a review made, show it or
-    /// the script.
-    Review,
-    /// Keep the script under `alias`; with none yet, ask for one.
-    Save { alias: Option<String> },
-    /// A saved script. Return runs it.
-    Run(scripts::Saved),
 }
 
 /// What a Command-K action does.
@@ -326,13 +311,7 @@ enum Act {
     ClearClips,
     OpenUrl(String),
     Brew { verb: brew::Verb, token: String, title: String, cask: bool },
-    /// Write a new script for the message, ignoring the one there is.
-    ScriptRewrite(String),
-    /// Forget the script being worked on.
-    ScriptStartOver,
-    /// Take a saved script up again, to change or review it.
-    ScriptEdit(scripts::Saved),
-    ScriptDelete(scripts::Saved),
+    DeleteScript(scripts::Saved),
 }
 
 /// One presented row. Return, click and the completion all act on this, never
@@ -356,9 +335,8 @@ impl Row {
             Kind::Notice { .. } | Kind::File { .. } | Kind::Setting { .. } => "Open",
             Kind::Brew { installed: false, .. } => "Install",
             Kind::Brew { ref homepage, .. } => if homepage.is_empty() { "" } else { "Open Page" },
-            Kind::Script(ScriptRow::Run(_)) => "Run",
-            Kind::Script(_) | Kind::Hint => "",
-            Kind::Action { .. } => "Run",
+            Kind::Hint => "",
+            Kind::Script(_) | Kind::Action { .. } => "Run",
         }
     }
 
@@ -378,32 +356,6 @@ struct AskRun {
     query: String,
     request: Option<ask::Request>,
     outcome: Option<Result<String, String>>,
-}
-
-/// The script being written: what the assistant produced, and what it is
-/// doing now. It outlives the panel being closed, until it is saved or
-/// started over; work in progress does not.
-#[derive(Default)]
-struct ScriptSession {
-    code: Option<String>,
-    /// Whether it compiles. `None` until the check comes back.
-    checked: Option<Result<(), String>>,
-    review: Option<String>,
-    /// The card shows the review rather than the script.
-    showing_review: bool,
-    work: Option<ScriptWork>,
-    /// The message the script now being written was asked with.
-    sent: String,
-    /// Why the last Generate (false) or Review (true) failed.
-    error: Option<(bool, String)>,
-    /// Said once after a save.
-    note: Option<String>,
-}
-
-enum ScriptWork {
-    Writing(ask::Request),
-    Checking(std::sync::mpsc::Receiver<Result<(), String>>),
-    Reviewing(ask::Request),
 }
 
 /// A file search the current query is waiting on.
@@ -451,8 +403,6 @@ pub struct State {
     shown_height: Cell<f64>,
     ask: RefCell<Option<AskRun>>,
     ask_timer: RefCell<Option<Retained<NSTimer>>>,
-    script: RefCell<ScriptSession>,
-    script_timer: RefCell<Option<Retained<NSTimer>>>,
     /// The saved scripts, read once per showing of the panel.
     script_list: RefCell<Option<Vec<scripts::Saved>>>,
     /// Clipboard history is what the field filters, instead of apps.
@@ -572,11 +522,6 @@ define_class!(
         #[unsafe(method(askTick:))]
         fn ask_tick(&self, _timer: Option<&AnyObject>) {
             self.poll_ask();
-        }
-
-        #[unsafe(method(scriptTick:))]
-        fn script_tick(&self, _timer: Option<&AnyObject>) {
-            self.poll_script();
         }
 
         #[unsafe(method(clipTick:))]
@@ -899,8 +844,6 @@ impl Controller {
             shown_height: Cell::new(0.0),
             ask: RefCell::new(None),
             ask_timer: RefCell::new(None),
-            script: RefCell::new(ScriptSession::default()),
-            script_timer: RefCell::new(None),
             script_list: RefCell::new(None),
             mode: Cell::new(None),
             clip_timer: RefCell::new(None),
@@ -1162,7 +1105,8 @@ impl Controller {
 
     pub fn dismiss(&self) {
         self.cancel_ask();
-        self.pause_script();
+        // Scripts are saved in Settings; the next showing reads them again.
+        self.ivars().script_list.borrow_mut().take();
         self.cancel_files();
         // How a brew job ended has been seen once it was on screen.
         if self.showing_brew() {
@@ -1474,9 +1418,9 @@ impl Controller {
             None
         };
         let script = if mode.is_none() && s.plugins.borrow().on("scripts") { scripts::keyword(&query) } else { None };
-        let rows = if let Some(typed) = script {
+        let rows = if let Some(filter) = script {
             self.cancel_files();
-            self.script_rows(typed)
+            self.script_rows(filter)
         } else if let Some(term) = brew_term {
             self.cancel_files();
             self.brew_rows(&term)
@@ -1595,11 +1539,34 @@ impl Controller {
             let typed = trimmed.to_lowercase();
             for saved in self.saved_scripts() {
                 if saved.alias == typed {
-                    rows.insert(0, run_row(saved));
+                    rows.insert(0, script_row(saved));
                 } else if saved.alias.starts_with(&typed) && rows.len() < MAX_ROWS {
-                    rows.push(run_row(saved));
+                    rows.push(script_row(saved));
                 }
             }
+        }
+        rows
+    }
+
+    // ------------------------------------------------------------ scripts
+
+    fn saved_scripts(&self) -> Vec<scripts::Saved> {
+        self.ivars().script_list.borrow_mut().get_or_insert_with(scripts::list).clone()
+    }
+
+    /// `script …`: the saved scripts whose alias starts with what follows.
+    fn script_rows(&self, filter: &str) -> Vec<Row> {
+        let filter = filter.to_lowercase();
+        let saved = self.saved_scripts();
+        let mut rows: Vec<Row> = saved.iter().filter(|s| s.alias.starts_with(&filter)).take(MAX_ROWS - 1).cloned().map(script_row).collect();
+        if rows.is_empty() {
+            let title = if saved.is_empty() { "No scripts yet" } else { "No script by that name" };
+            rows.push(Row {
+                id: "script:none".into(),
+                title: title.into(),
+                subtitle: Some("Write one in Settings › Plugins › Scripts".into()),
+                kind: Kind::Hint,
+            });
         }
         rows
     }
@@ -1956,9 +1923,8 @@ impl Controller {
             Kind::Setting { .. } => format!("Open {}", row.title),
             Kind::Brew { installed: false, .. } => format!("Install {}", row.title),
             Kind::Brew { .. } => "Open Home Page".to_string(),
-            Kind::Script(ScriptRow::Run(saved)) => format!("Run {}", saved.alias),
-            Kind::Script(ScriptRow::Generate { .. }) => row.title.clone(),
-            Kind::Script(_) | Kind::Hint | Kind::Action { .. } => return Vec::new(),
+            Kind::Script(saved) => format!("Run {}", saved.alias),
+            Kind::Hint | Kind::Action { .. } => return Vec::new(),
         };
         let mut list = vec![action(0, primary, Act::Primary, "return")];
         let mut add = |title: String, act: Act, symbol: &'static str| {
@@ -2008,19 +1974,9 @@ impl Controller {
                 add(format!("Copy “{line}”"), Act::Copy(line), "doc.on.doc");
             }
             Kind::Setting { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
-            Kind::Script(ScriptRow::Generate { message }) => {
-                if s.script.borrow().code.is_some() {
-                    if !message.is_empty() {
-                        add("Rewrite From Scratch".into(), Act::ScriptRewrite(message.clone()), "arrow.counterclockwise");
-                    }
-                    add("Start Over".into(), Act::ScriptStartOver, "trash");
-                }
-            }
-            Kind::Script(ScriptRow::Run(saved)) => {
-                add("Change or Review".into(), Act::ScriptEdit(saved.clone()), "pencil");
-                let path = saved.path.to_string_lossy().into_owned();
-                add("Show in Finder".into(), Act::Reveal(path), "folder");
-                add(format!("Delete {}", saved.alias), Act::ScriptDelete(saved.clone()), "trash");
+            Kind::Script(saved) => {
+                add("Show in Finder".into(), Act::Reveal(saved.path.to_string_lossy().into_owned()), "folder");
+                add(format!("Delete {}", saved.alias), Act::DeleteScript(saved.clone()), "trash");
             }
             Kind::File { path, .. } => {
                 add("Show in Finder".into(), Act::Reveal(path.clone()), "folder");
@@ -2091,31 +2047,9 @@ impl Controller {
                 clipboard::clear_unpinned();
                 self.present_inner(false);
             }
-            Act::ScriptRewrite(message) => {
-                self.leave_actions();
-                self.start_script(message, true);
-            }
-            Act::ScriptStartOver => {
-                self.leave_actions();
-                self.pause_script();
-                *s.script.borrow_mut() = ScriptSession::default();
-                self.set_query("script ");
-                self.present();
-            }
-            Act::ScriptEdit(saved) => {
-                self.leave_actions();
-                self.pause_script();
-                if let Some(code) = scripts::read(saved) {
-                    let checking = scripts::check_in_background(&code);
-                    *s.script.borrow_mut() =
-                        ScriptSession { code: Some(code), work: Some(ScriptWork::Checking(checking)), ..Default::default() };
-                    self.watch_script();
-                }
-                self.set_query("script ");
-                self.present();
-            }
-            Act::ScriptDelete(saved) => {
+            Act::DeleteScript(saved) => {
                 scripts::delete(saved);
+                event_log(&format!("script {}: deleted", saved.alias));
                 s.script_list.borrow_mut().take();
                 self.leave_actions();
                 self.present();
@@ -2159,8 +2093,7 @@ impl Controller {
                 Kind::Link { .. } => format!(" — {}", row.title),
                 Kind::Ask { pending: false, .. } => format!(" — {}", row.title),
                 Kind::Ask { .. } | Kind::Answer { .. } | Kind::Notice { .. } | Kind::Action { .. } | Kind::Hint => String::new(),
-                Kind::Script(ScriptRow::Run(_)) => format!(" — {}", row.title),
-                Kind::Script(_) => String::new(),
+                Kind::Script(_) => " — Run Script".to_string(),
                 Kind::Clip { .. } | Kind::File { .. } => format!(" — {}", row.action()),
                 Kind::Setting { .. } => format!(" — {}", row.action()),
                 Kind::Brew { .. } if row.action().is_empty() => String::new(),
@@ -2306,8 +2239,10 @@ impl Controller {
                 self.run_action(act);
                 return;
             }
-            Kind::Script(script) => {
-                self.activate_script(script);
+            Kind::Script(saved) => {
+                // Hide first; the script may bring another app forward.
+                self.dismiss();
+                scripts::run(saved, event_log);
                 return;
             }
             Kind::Ask { pending: true, .. } => return, // already asked; a second Return does nothing
@@ -2437,11 +2372,8 @@ impl Controller {
                 let symbol = match kind {
                     Kind::Action { symbol, .. } => symbol,
                     Kind::Ask { .. } => "sparkles",
-                    Kind::Script(ScriptRow::Generate { .. }) => "wand.and.stars",
-                    Kind::Script(ScriptRow::Review) => "checklist",
-                    Kind::Script(ScriptRow::Save { .. }) => "square.and.arrow.down",
-                    Kind::Script(ScriptRow::Run(_)) => "applescript",
-                    Kind::Hint if row.id.starts_with("script:") => "applescript",
+                    Kind::Script(_) => "applescript",
+                    Kind::Hint if row.id == "script:none" => "applescript",
                     Kind::Notice { .. } => "exclamationmark.triangle",
                     Kind::Clip { .. } => "doc.on.clipboard",
                     Kind::Brew { installed: true, .. } => "checkmark.circle.fill",
@@ -2469,336 +2401,6 @@ impl Controller {
         view.setImage(symbol.as_deref());
         view.setContentTintColor(Some(&NSColor::secondaryLabelColor()));
         (view, false)
-    }
-
-    // ------------------------------------------------------------ scripts
-
-    fn saved_scripts(&self) -> Vec<scripts::Saved> {
-        self.ivars().script_list.borrow_mut().get_or_insert_with(scripts::list).clone()
-    }
-
-    /// Put `text` in the field as if typed, with the caret at its end.
-    fn set_query(&self, text: &str) {
-        let s = self.ivars();
-        s.field.setStringValue(&ns(text));
-        if let Some(editor) = s.field.currentEditor() {
-            editor.setSelectedRange(objc2_foundation::NSRange::new(ns(text).length(), 0));
-        }
-        *s.query.borrow_mut() = text.to_string();
-    }
-
-    /// The assistant that writes and reviews scripts: Ask's default.
-    fn script_tool(&self) -> (String, Vec<String>) {
-        let config = self.ivars().config.borrow();
-        let tool = config.ask.default.clone();
-        let command = config.ask.tools.get(&tool).cloned().unwrap_or_default();
-        (display_name(&tool), command)
-    }
-
-    /// Generate and Review, always; then Save once there is a script, and the
-    /// script or its review on a card. With no script yet, the saved ones.
-    fn script_rows(&self, typed: scripts::Typed) -> Vec<Row> {
-        let s = self.ivars();
-        let (name, _) = self.script_tool();
-        let session = s.script.borrow();
-        let hint = |id: &str, title: &str, subtitle: String| Row {
-            id: format!("script:{id}"),
-            title: title.to_string(),
-            subtitle: Some(subtitle).filter(|t| !t.is_empty()),
-            kind: Kind::Hint,
-        };
-        let row = |id: &str, title: String, subtitle: String, script: ScriptRow| Row {
-            id: format!("script:{id}"),
-            title,
-            subtitle: Some(subtitle).filter(|t| !t.is_empty()),
-            kind: Kind::Script(script),
-        };
-        let mut rows = Vec::new();
-
-        match typed {
-            scripts::Typed::Save(typed) => match (&session.code, scripts::alias(typed)) {
-                (None, _) => rows.push(hint("save", "Nothing to save yet", "Type “script” and what it should do".into())),
-                (Some(_), Some(alias)) => {
-                    let taken = self.saved_scripts().iter().any(|saved| saved.alias == alias);
-                    let note = if taken {
-                        "Replaces the script already saved under this alias".to_string()
-                    } else {
-                        format!("Typing {alias} will then run it")
-                    };
-                    rows.push(row("save", format!("Save as “{alias}”"), note, ScriptRow::Save { alias: Some(alias) }));
-                }
-                (Some(_), None) if typed.is_empty() => {
-                    rows.push(hint("save", "Name the script", "Type one word after “script save”: its alias".into()))
-                }
-                (Some(_), None) => {
-                    rows.push(hint("save", "Not an alias", "One word: letters, digits, - and _ (and not “script”)".into()))
-                }
-            },
-            scripts::Typed::Message(message) => {
-                let writing = matches!(session.work, Some(ScriptWork::Writing(_)));
-                let reviewing = matches!(session.work, Some(ScriptWork::Reviewing(_)));
-                let failed = |review: bool| session.error.as_ref().filter(|(r, _)| *r == review).map(|(_, e)| e.clone());
-
-                let (title, subtitle) = match (&session.code, message.is_empty()) {
-                    _ if writing => (format!("{name} is writing the script…"), session.sent.clone()),
-                    (None, true) => ("Generate".to_string(), "Type what the script should do, then press Return".to_string()),
-                    (None, false) => (format!("Generate with {name}"), message.to_string()),
-                    (Some(_), true) => ("Change the script".to_string(), "Type a fix, or something else to write instead, then press Return".to_string()),
-                    (Some(_), false) => (format!("Change the script with {name}"), message.to_string()),
-                };
-                let (title, subtitle) = match failed(false) {
-                    Some(error) if !writing => (format!("{name} could not write it · Return tries again"), error),
-                    _ => (title, subtitle),
-                };
-                rows.push(row("generate", title, subtitle, ScriptRow::Generate { message: message.to_string() }));
-
-                let (title, subtitle) = match (&session.code, &session.review) {
-                    _ if reviewing => (format!("{name} is reviewing the script…"), String::new()),
-                    (None, _) => ("Review".to_string(), "Nothing to review yet: generate a script first".to_string()),
-                    (Some(_), None) => (format!("Review with {name}"), "Says what the script does and what could go wrong".to_string()),
-                    (Some(_), Some(_)) if session.showing_review => ("Show the script".to_string(), "The review is below".to_string()),
-                    (Some(_), Some(_)) => ("Show the review".to_string(), "The script is below".to_string()),
-                };
-                let (title, subtitle) = match failed(true) {
-                    Some(error) if !reviewing => (format!("{name} could not review it · Return tries again"), error),
-                    _ => (title, subtitle),
-                };
-                rows.push(row("review", title, subtitle, ScriptRow::Review));
-
-                if let (Some(code), false) = (&session.code, writing) {
-                    match &session.checked {
-                        None => rows.push(hint("save", "Save…", "Checking that it compiles".into())),
-                        Some(Err(error)) => rows.push(hint("save", "It does not compile yet", format!("{error} · type a fix above"))),
-                        Some(Ok(())) => {
-                            let risks = scripts::risks(code);
-                            let note = if risks.is_empty() {
-                                "It compiles. Nothing runs until you save it and type its alias".to_string()
-                            } else {
-                                format!("Note: it {}", risks.join(", "))
-                            };
-                            rows.push(row("save", "Save under an alias…".to_string(), note, ScriptRow::Save { alias: None }));
-                        }
-                    }
-                } else if session.code.is_none() {
-                    if let Some(note) = &session.note {
-                        rows.push(hint("saved", note, String::new()));
-                    }
-                    let typed = message.to_lowercase();
-                    let saved = self.saved_scripts().into_iter().filter(|saved| saved.alias.starts_with(&typed));
-                    rows.extend(saved.take(MAX_ROWS - rows.len()).map(run_row));
-                }
-            }
-        }
-
-        // The card takes what is left of the panel.
-        if let Some(code) = &session.code {
-            let (heading, text) = match (&session.review, session.showing_review) {
-                (Some(review), true) => (format!("Review by {name}"), review),
-                _ => ("Script".to_string(), code),
-            };
-            let used: f64 = rows.iter().map(Row::height).sum();
-            let (height, truncated) = self.card_height(text, ROW_H * MAX_ROWS as f64 - used);
-            rows.push(Row {
-                id: "script:card".into(),
-                title: text.lines().next().unwrap_or("").to_string(),
-                subtitle: None,
-                kind: Kind::Answer { tool: heading, text: text.clone(), height, truncated },
-            });
-        }
-        rows
-    }
-
-    fn activate_script(&self, script: &ScriptRow) {
-        let s = self.ivars();
-        match script {
-            ScriptRow::Generate { message } => self.start_script(message, false),
-            ScriptRow::Review => {
-                let request = {
-                    let mut session = s.script.borrow_mut();
-                    if session.work.is_some() {
-                        return; // one thing at a time
-                    }
-                    let Some(code) = session.code.clone() else { return };
-                    if session.review.is_some() {
-                        session.showing_review = !session.showing_review;
-                        None
-                    } else {
-                        session.error = None;
-                        let (_, command) = self.script_tool();
-                        match ask::start_prompt(&command, &scripts::prompt_review(&code)) {
-                            Ok(request) => session.work = Some(ScriptWork::Reviewing(request)),
-                            Err(error) => session.error = Some((true, error)),
-                        }
-                        Some(())
-                    }
-                };
-                if request.is_some() {
-                    self.watch_script();
-                }
-                self.present_inner(false);
-            }
-            ScriptRow::Save { alias: None } => {
-                self.set_query("script save ");
-                self.present();
-            }
-            ScriptRow::Save { alias: Some(alias) } => {
-                let code = s.script.borrow().code.clone();
-                let Some(code) = code else { return };
-                match scripts::save(alias, &code) {
-                    Ok(_) => {
-                        event_log(&format!("script {alias}: saved"));
-                        self.pause_script();
-                        *s.script.borrow_mut() =
-                            ScriptSession { note: Some(format!("Saved. Type {alias} to run it")), ..Default::default() };
-                        s.script_list.borrow_mut().take();
-                        self.set_query("script");
-                    }
-                    Err(error) => eprintln!("[rs] script: {error}"),
-                }
-                self.present();
-            }
-            ScriptRow::Run(saved) => {
-                self.dismiss();
-                scripts::run(saved, event_log);
-            }
-        }
-    }
-
-    /// Ask the assistant for a script: a change to the one there is, or a
-    /// new one when there is none or `fresh` says to ignore it.
-    fn start_script(&self, message: &str, fresh: bool) {
-        let s = self.ivars();
-        {
-            let mut session = s.script.borrow_mut();
-            // One thing at a time, and nothing to ask without a message.
-            if message.is_empty() || session.work.is_some() {
-                return;
-            }
-            let prompt = match &session.code {
-                Some(code) if !fresh => scripts::prompt_change(code, session.review.as_deref(), message),
-                _ => scripts::prompt_new(message),
-            };
-            let (_, command) = self.script_tool();
-            session.error = None;
-            session.note = None;
-            session.sent = message.to_string();
-            match ask::start_prompt(&command, &prompt) {
-                Ok(request) => session.work = Some(ScriptWork::Writing(request)),
-                Err(error) => session.error = Some((false, error)),
-            }
-        }
-        self.watch_script();
-        self.present_inner(false);
-    }
-
-    fn watch_script(&self) {
-        let s = self.ivars();
-        if s.script.borrow().work.is_none() || s.script_timer.borrow().is_some() {
-            return;
-        }
-        let timer = unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.1, self, sel!(scriptTick:), None, true)
-        };
-        *s.script_timer.borrow_mut() = Some(timer);
-    }
-
-    fn poll_script(&self) {
-        let s = self.ivars();
-        // Whether something changed, and whether a script just arrived.
-        let (changed, arrived) = {
-            let mut session = s.script.borrow_mut();
-            let late = |request: &ask::Request| {
-                (request.started.elapsed() > ask::DEADLINE).then(|| Err("no answer in time".to_string()))
-            };
-            match session.work.take() {
-                None => (false, false),
-                Some(ScriptWork::Writing(request)) => match request.poll().or_else(|| late(&request)) {
-                    None => {
-                        session.work = Some(ScriptWork::Writing(request));
-                        (false, false)
-                    }
-                    Some(Ok(output)) => {
-                        let code = scripts::extract(&output);
-                        if code.is_empty() {
-                            session.error = Some((false, "it printed no script".into()));
-                            (true, false)
-                        } else {
-                            session.work = Some(ScriptWork::Checking(scripts::check_in_background(&code)));
-                            session.code = Some(code);
-                            session.checked = None;
-                            session.review = None;
-                            session.showing_review = false;
-                            (true, true)
-                        }
-                    }
-                    Some(Err(error)) => {
-                        session.error = Some((false, error));
-                        (true, false)
-                    }
-                },
-                Some(ScriptWork::Checking(result)) => match result.try_recv() {
-                    Ok(result) => {
-                        session.checked = Some(result);
-                        (true, false)
-                    }
-                    Err(std::sync::mpsc::TryRecvError::Empty) => {
-                        session.work = Some(ScriptWork::Checking(result));
-                        (false, false)
-                    }
-                    Err(_) => {
-                        session.checked = Some(Err("could not be checked".into()));
-                        (true, false)
-                    }
-                },
-                Some(ScriptWork::Reviewing(request)) => match request.poll().or_else(|| late(&request)) {
-                    None => {
-                        session.work = Some(ScriptWork::Reviewing(request));
-                        (false, false)
-                    }
-                    Some(Ok(review)) => {
-                        session.review = Some(review);
-                        session.showing_review = true;
-                        (true, false)
-                    }
-                    Some(Err(error)) => {
-                        session.error = Some((true, error));
-                        (true, false)
-                    }
-                },
-            }
-        };
-        if s.script.borrow().work.is_none() {
-            if let Some(timer) = s.script_timer.borrow_mut().take() {
-                timer.invalidate();
-            }
-        }
-        if !changed || !s.panel.isVisible() {
-            return;
-        }
-        // The request has been answered: the field is cleared for the next
-        // one, unless something else has been typed meanwhile.
-        if arrived {
-            let sent = s.script.borrow().sent.clone();
-            let query = s.query.borrow().clone();
-            if scripts::keyword(&query) == Some(scripts::Typed::Message(&sent)) {
-                self.set_query("script ");
-            }
-        }
-        if scripts::keyword(&s.query.borrow().clone()).is_some() && s.actions.borrow().is_none() {
-            self.present_inner(false);
-        }
-    }
-
-    /// Stop the assistant if it is working; the script itself is kept. A
-    /// compile check is left to finish.
-    fn pause_script(&self) {
-        let s = self.ivars();
-        let mut session = s.script.borrow_mut();
-        if matches!(session.work, Some(ScriptWork::Writing(_) | ScriptWork::Reviewing(_))) {
-            session.work = None; // dropping the request stops the tool
-        }
-        session.note = None;
-        s.script_list.borrow_mut().take();
     }
 
     // ------------------------------------------------------------ ask
@@ -2911,18 +2513,13 @@ impl Controller {
     /// Row height for an answer: its text, a heading line and padding, kept
     /// inside the panel. Longer answers are cut off on screen but copied whole.
     fn answer_height(&self, text: &str) -> (f64, bool) {
-        self.card_height(text, ROW_H * MAX_ROWS as f64)
-    }
-
-    /// As `answer_height`, kept within `limit`.
-    fn card_height(&self, text: &str, limit: f64) -> (f64, bool) {
         let label = self.answer_label(text);
         let size = label
             .cell()
             .map(|c| c.cellSizeForBounds(NSRect::new(NSPoint::ZERO, NSSize::new(Self::ANSWER_WIDTH, 10_000.0))))
             .unwrap_or(NSSize::new(0.0, 20.0));
-        let wanted = size.height + 54.0;
-        (wanted.clamp(72.0, limit.max(72.0)), wanted > limit)
+        let (wanted, limit) = (size.height + 54.0, ROW_H * MAX_ROWS as f64);
+        (wanted.clamp(72.0, limit), wanted > limit)
     }
 
     fn answer_card(&self, row: &Row, tool: &str, text: &str, truncated: bool) -> Retained<NSView> {
@@ -2944,7 +2541,7 @@ impl Controller {
         let note = if truncated {
             "too long to show in full · return copies all of it"
         } else {
-            "return copies it"
+            "return copies the answer"
         };
         let heading = NSTextField::labelWithString(&ns(&format!("{tool} · {note}")), mtm);
         heading.setFont(Some(&NSFont::systemFontOfSize(11.0)));
@@ -3175,12 +2772,12 @@ fn file_row(hit: &files::Hit) -> Row {
 }
 
 /// Keep the list inside the fixed window.
-fn run_row(saved: scripts::Saved) -> Row {
+fn script_row(saved: scripts::Saved) -> Row {
     Row {
-        id: format!("script:run:{}", saved.alias),
+        id: format!("script:{}", saved.alias),
         title: saved.alias.clone(),
         subtitle: Some("Script".into()),
-        kind: Kind::Script(ScriptRow::Run(saved)),
+        kind: Kind::Script(saved),
     }
 }
 
