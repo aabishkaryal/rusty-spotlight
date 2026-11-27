@@ -1111,9 +1111,9 @@ fn appearance(mtm: MainThreadMarker) -> Retained<NSViewController> {
 /// The Plugins tab: a list of plugins down the left, the selected one's page
 /// on the right.
 const SIDEBAR_W: f64 = 196.0;
-const PANE_W: f64 = 524.0;
+const PANE_W: f64 = 640.0;
 const PANE_LABEL_W: f64 = 104.0;
-const PLUGINS_H: f64 = 440.0;
+const PLUGINS_H: f64 = 660.0;
 const ROW_H: f64 = 32.0;
 
 /// How long clipboard history keeps unpinned items: (menu title, keep_days).
@@ -1361,44 +1361,63 @@ fn text_area(editable: bool, mono: bool, mtm: MainThreadMarker) -> (Retained<NSS
 }
 
 fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
-    let (x, w) = (28.0, PANE_W - 56.0);
+    // Everything sits in the control column, captions to its left, as on
+    // the other pages.
+    let (x, w) = (f.control_x(), PANE_W - f.control_x() - 28.0);
+    const GAP: f64 = 8.0;
     let field = |placeholder: &str| {
         let field = NSTextField::textFieldWithString(&ns(""), mtm);
         field.setPlaceholderString(Some(&ns(placeholder)));
         field
     };
+    // A push button at its natural size, but no narrower than `least`.
+    let push = |title: &str, action: Sel, least: f64| {
+        let b = button(title, action, mtm);
+        let size = b.frame().size;
+        (b, size.width.max(least), size.height)
+    };
 
-    // Which script, its alias, and keeping or deleting it.
+    // Which script, and the word that runs it.
     let picker = popup(&[NEW_SCRIPT], sel!(scriptPicked:), mtm);
-    f.place(&picker, x - 2.0, f.y, 150.0, 26.0);
-    let alias = field("alias, e.g. quitall");
-    f.place(&alias, x + 156.0, f.y + 2.0, 150.0, 22.0);
-    let save = button("Save", sel!(scriptSave:), mtm);
-    f.place(&save, x + w - 144.0, f.y - 2.0, 70.0, 30.0);
-    let delete = button("Delete", sel!(scriptDelete:), mtm);
-    f.place(&delete, x + w - 74.0, f.y - 2.0, 76.0, 30.0);
-    f.y += 34.0;
+    f.row("Script:", &picker, 220.0, 26.0);
+    f.gap(GAP);
+    let alias = field("quitall");
+    f.row("Alias:", &alias, 220.0, 22.0);
+    f.note("One word. Typing it in the launcher runs the script.");
+    f.separator();
 
-    // What to ask, and the two buttons.
-    let message = field("What should it do? Or what to change in it");
-    f.place(&message, x, f.y + 2.0, w - 184.0, 22.0);
-    let generate = button("Generate", sel!(scriptGenerate:), mtm);
-    f.place(&generate, x + w - 178.0, f.y - 2.0, 94.0, 30.0);
-    let review_button = button("Review", sel!(scriptReview:), mtm);
-    f.place(&review_button, x + w - 84.0, f.y - 2.0, 86.0, 30.0);
-    f.y += 34.0;
+    // What to ask for, and the two buttons.
+    let message = field("What should the script do? Or what to change in it");
+    f.row("Ask for:", &message, w, 22.0);
+    f.gap(GAP);
+    let (generate, generate_w, h) = push("Generate", sel!(scriptGenerate:), 96.0);
+    let (review_button, review_w, _) = push("Review", sel!(scriptReview:), 96.0);
+    f.place(&generate, x, f.y, generate_w, h);
+    f.place(&review_button, x + generate_w + GAP, f.y, review_w, h);
+    f.y += h + GAP + 4.0;
 
     let (scroll, code) = text_area(true, true, mtm);
-    f.place(&scroll, x, f.y, w, 120.0);
-    f.y += 125.0;
+    f.caption("AppleScript:", 17.0);
+    f.place(&scroll, x, f.y, w, 190.0);
+    f.y += 190.0 + 5.0;
     let status = label("Generate writes the script, and afterwards changes it as you ask. Nothing runs until you save it and type its alias.", 11.0, true, mtm);
-    status.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
     status.setMaximumNumberOfLines(2);
-    f.place(&status, x, f.y, w, 28.0);
-    f.y += 32.0;
+    f.place(&status, x + 2.0, f.y, w - 4.0, 28.0);
+    f.y += 28.0 + GAP;
+
     let (scroll, review) = text_area(false, false, mtm);
-    f.place(&scroll, x, f.y, w, 76.0);
-    f.y += 76.0;
+    f.caption("Review:", 17.0);
+    f.place(&scroll, x, f.y, w, 100.0);
+    f.y += 100.0 + GAP + 4.0;
+
+    // Keeping it is the page's main action, at the trailing edge; removing
+    // it stands apart at the leading one.
+    let (delete, delete_w, _) = push("Delete", sel!(scriptDelete:), 80.0);
+    let (save, save_w, _) = push("Save", sel!(scriptSave:), 96.0);
+    save.setKeyEquivalent(&ns("\r"));
+    f.place(&delete, x, f.y, delete_w, h);
+    f.place(&save, x + w - save_w, f.y, save_w, h);
+    f.y += h;
 
     SCRIPT_PANE.set(Some(ScriptPane { picker, alias, message, code, review, status, buttons: [generate, review_button, save, delete] }));
     script_fill_picker(None);
