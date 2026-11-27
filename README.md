@@ -84,7 +84,7 @@ Open Settings from the menu bar icon, by typing `settings` in the launcher, or b
 
 ## Plugins
 
-Every feature is a plugin. Settings › Plugins lists them down the left; each has its own page with its switch and its settings (aliases under Apps, keywords under Websites, the default currency under Currency, and so on). The plugins: Apps, Ask, Websites, Calculator, Currency, Units and World time start on; Files, Clipboard and Homebrew start off. A plugin that is off does no work at all. With Currency off, for example, no exchange rate is ever fetched or read from disk, and `100 usd` shows nothing.
+Every feature is a plugin. Settings › Plugins lists them down the left; each has its own page with its switch and its settings (aliases under Apps, keywords under Websites, the default currency under Currency, and so on). The plugins: Apps, Ask, Websites, Calculator, Currency, Units and World time start on; Files, Clipboard, Homebrew and Scripts start off. A plugin that is off does no work at all. With Currency off, for example, no exchange rate is ever fetched or read from disk, and `100 usd` shows nothing.
 
 The same switch in the configuration file:
 
@@ -115,6 +115,20 @@ Off until you switch it on. `brew ripgrep` searches every Homebrew formula and c
 - The catalogue (about 50 MB from formulae.brew.sh) is fetched once a week, only when you use a brew search, by a helper process that boils it down to a 1.6 MB index and exits. The launcher's own memory does not grow.
 - An install that needs your password (some casks) fails rather than hanging; copy the command and run it in Terminal.
 - `rusty-spotlight --brew git` prints how packages rank for a query.
+
+### Scripts
+
+Off until you switch it on. `script quit every app except Finder` has your assistant (the default one under Ask) write an AppleScript. Two rows are always there:
+
+- **Generate** writes the script. Once there is one, whatever you type next changes it: a fix is made to the same script, and a different request replaces it. Command-K offers Rewrite From Scratch and Start Over.
+- **Review** has the assistant read the script back: what it does step by step, which apps it controls, anything that deletes, sends or runs shell commands, and whether to change it first. The next change you ask for takes the review into account.
+
+The script is checked with `osacompile` as soon as it arrives, without being run; one that doesn't compile can't be saved until it is fixed. **Save under an alias…** (or `script save quitall`) keeps it as `~/.config/rusty-spotlight/scripts/quitall.applescript`, and typing `quitall` then runs it. `script` alone lists what you've saved; Command-K on one offers Change or Review, Show in Finder and Delete.
+
+- Nothing an assistant writes is run as it arrives. A script runs only after you saved it, and only when you press Return on its alias.
+- Before saving, the row says if the script runs shell commands, asks for your password, deletes things, or presses keys.
+- The first time a script controls an app, macOS asks whether Rusty Spotlight may. Scripts that press keys or click also need Accessibility.
+- How a run ended is in the log (`~/Library/Logs/rusty-spotlight/launcher.log` for a source install).
 
 ### A shortcut of its own
 

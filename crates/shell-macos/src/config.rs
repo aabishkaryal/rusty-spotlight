@@ -165,7 +165,7 @@ grok = ["grok", "-p", "{question}", "--no-subagents"]
 # that is off does no work at all: no network, no background activity.
 # The features: apps, ask, websites, calculator, currency, units, time,
 # settings (System Settings panes and sections), and
-# three that start off: files, clipboard and brew.
+# four that start off: files, clipboard, brew and scripts.
 # [plugins.currency]
 # enabled = false
 
@@ -197,6 +197,14 @@ grok = ["grok", "-p", "{question}", "--no-subagents"]
 # hotkey = ""
 # keep_days = 30
 # ignore_apps = ["com.apple.Passwords", "com.apple.keychainaccess"]
+
+# Scripts: "script quit every app except Finder" has the default assistant
+# under [ask] write an AppleScript. Generate writes it, and afterwards changes
+# it as you ask; Review has the assistant say what it does and what could go
+# wrong. "script save quitall" keeps it in ~/.config/rusty-spotlight/scripts,
+# and typing quitall then runs it. Nothing is run before you save it.
+# [plugins.scripts]
+# enabled = true
 "##;
 
 pub fn path() -> Option<PathBuf> {

@@ -18,6 +18,7 @@ mod hotkey;
 mod keytap;
 mod plugins;
 mod rates;
+mod scripts;
 mod settings;
 mod spaces;
 mod store;
