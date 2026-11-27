@@ -9,6 +9,7 @@
 A fast Spotlight replacement for macOS, written in Rust. It looks and moves like Spotlight, on the same Liquid Glass, but only searches what you ask it to:
 
 - **Apps:** type a few letters and press Return. It learns which results you pick.
+- **Quit apps:** `quit` lists the open apps, one row each (Quit Google Chrome, Quit Safari…), then Quit All Apps. `quit chrome` narrows it, `quit all` leaves only the last row, and `force quit` does the same without letting apps ask about unsaved changes. Finder is never quit.
 - **Calculator:** `12*7`, `15% of 2400`, `2400 + 18%`.
 - **Currency:** `100 usd to inr`, `$100`, `500 aed`. Rates come from Yahoo Finance and work offline from the cache.
 - **Units:** `5 km to mi`, `70kg in lb`, `100 f to c`, `6 ft`.
