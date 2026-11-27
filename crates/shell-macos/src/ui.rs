@@ -1496,7 +1496,7 @@ impl Controller {
                 self.saved_scripts()
                     .into_iter()
                     .filter_map(|saved| {
-                        let place = if saved.alias.starts_with(&typed) {
+                        let place = if scripts::alias_starts(&saved.alias, &typed) {
                             2
                         } else if scripts::described_by(&saved, &typed) {
                             4
@@ -1578,9 +1578,8 @@ impl Controller {
 
     /// `script …`: the saved scripts whose alias starts with what follows.
     fn script_rows(&self, filter: &str) -> Vec<Row> {
-        let filter = filter.to_lowercase();
         let saved = self.saved_scripts();
-        let mut rows: Vec<Row> = saved.iter().filter(|s| s.alias.starts_with(&filter)).take(MAX_ROWS - 1).cloned().map(|saved| script_row(saved, "")).collect();
+        let mut rows: Vec<Row> = saved.iter().filter(|s| filter.is_empty() || scripts::alias_starts(&s.alias, filter)).take(MAX_ROWS - 1).cloned().map(|saved| script_row(saved, "")).collect();
         if rows.is_empty() {
             let title = if saved.is_empty() { "No scripts yet" } else { "No script by that name" };
             rows.push(Row {

@@ -268,7 +268,19 @@ fn compiler_message(stderr: &str) -> String {
 pub fn invocation<'a>(alias: &str, query: &'a str) -> Option<&'a str> {
     let text = query.trim();
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    (word.to_lowercase() == alias).then(|| rest.trim())
+    (plain(word) == plain(alias)).then(|| rest.trim())
+}
+
+/// An alias, or what was typed for one, as it is compared: lower case, with
+/// the hyphens and underscores left out, so `ecipay` finds `eci-payments`.
+fn plain(text: &str) -> String {
+    text.to_lowercase().chars().filter(|c| !matches!(c, '-' | '_')).collect()
+}
+
+/// Whether `typed` is the start of `alias`, hyphens and underscores aside.
+pub fn alias_starts(alias: &str, typed: &str) -> bool {
+    let typed = plain(typed.trim());
+    !typed.is_empty() && plain(alias).starts_with(&typed)
 }
 
 /// An alias from whatever was typed in the alias field: lower case, with
@@ -341,6 +353,14 @@ mod tests {
         assert_eq!(invocation("quitapp", " QuitApp  Google Chrome "), Some("Google Chrome"));
         assert_eq!(invocation("quitapp", "quitapps"), None);
         assert_eq!(invocation("quitapp", "quit"), None);
+        // Hyphens and underscores need not be typed.
+        assert_eq!(invocation("eci-payments", "ecipayments"), Some(""));
+        assert_eq!(invocation("eci-payments", "Eci-Payments today"), Some("today"));
+        assert!(alias_starts("eci-payments", "ecipay"));
+        assert!(alias_starts("eci-payments", "eci-p"));
+        assert!(alias_starts("ecipayments", "eci_pay"));
+        assert!(!alias_starts("eci-payments", "pay"));
+        assert!(!alias_starts("eci-payments", "-"));
         assert_eq!(tidy_alias(" Quit Apps "), Some("quit-apps".into()));
         assert_eq!(tidy_alias("a/b"), None);
     }
