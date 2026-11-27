@@ -288,8 +288,9 @@ enum Kind {
     Brew { token: String, cask: bool, installed: bool, homepage: String },
     /// A System Settings pane or section. Return opens it.
     Setting { url: String, icon: String },
-    /// A saved script. Return runs it.
-    Script(scripts::Saved),
+    /// A saved script. Return runs it, with `argument` (what was typed
+    /// after its alias) if there is one.
+    Script { saved: scripts::Saved, argument: String },
     /// A line of explanation. Return does nothing.
     Hint,
     /// One of the selected row's actions, listed by Command-K (FR-40).
@@ -336,7 +337,7 @@ impl Row {
             Kind::Brew { installed: false, .. } => "Install",
             Kind::Brew { ref homepage, .. } => if homepage.is_empty() { "" } else { "Open Page" },
             Kind::Hint => "",
-            Kind::Script(_) | Kind::Action { .. } => "Run",
+            Kind::Script { .. } | Kind::Action { .. } => "Run",
         }
     }
 
@@ -1538,10 +1539,10 @@ impl Controller {
         if trimmed.chars().count() >= 2 && s.plugins.borrow().on("scripts") {
             let typed = trimmed.to_lowercase();
             for saved in self.saved_scripts() {
-                if saved.alias == typed {
-                    rows.insert(0, script_row(saved));
+                if let Some(argument) = scripts::invocation(&saved.alias, trimmed) {
+                    rows.insert(0, script_row(saved, argument));
                 } else if saved.alias.starts_with(&typed) && rows.len() < MAX_ROWS {
-                    rows.push(script_row(saved));
+                    rows.push(script_row(saved, ""));
                 }
             }
         }
@@ -1558,7 +1559,7 @@ impl Controller {
     fn script_rows(&self, filter: &str) -> Vec<Row> {
         let filter = filter.to_lowercase();
         let saved = self.saved_scripts();
-        let mut rows: Vec<Row> = saved.iter().filter(|s| s.alias.starts_with(&filter)).take(MAX_ROWS - 1).cloned().map(script_row).collect();
+        let mut rows: Vec<Row> = saved.iter().filter(|s| s.alias.starts_with(&filter)).take(MAX_ROWS - 1).cloned().map(|saved| script_row(saved, "")).collect();
         if rows.is_empty() {
             let title = if saved.is_empty() { "No scripts yet" } else { "No script by that name" };
             rows.push(Row {
@@ -1923,7 +1924,7 @@ impl Controller {
             Kind::Setting { .. } => format!("Open {}", row.title),
             Kind::Brew { installed: false, .. } => format!("Install {}", row.title),
             Kind::Brew { .. } => "Open Home Page".to_string(),
-            Kind::Script(saved) => format!("Run {}", saved.alias),
+            Kind::Script { saved, .. } => format!("Run {}", saved.alias),
             Kind::Hint | Kind::Action { .. } => return Vec::new(),
         };
         let mut list = vec![action(0, primary, Act::Primary, "return")];
@@ -1974,7 +1975,7 @@ impl Controller {
                 add(format!("Copy “{line}”"), Act::Copy(line), "doc.on.doc");
             }
             Kind::Setting { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
-            Kind::Script(saved) => {
+            Kind::Script { saved, .. } => {
                 add("Show in Finder".into(), Act::Reveal(saved.path.to_string_lossy().into_owned()), "folder");
                 add(format!("Delete {}", saved.alias), Act::DeleteScript(saved.clone()), "trash");
             }
@@ -2093,7 +2094,7 @@ impl Controller {
                 Kind::Link { .. } => format!(" — {}", row.title),
                 Kind::Ask { pending: false, .. } => format!(" — {}", row.title),
                 Kind::Ask { .. } | Kind::Answer { .. } | Kind::Notice { .. } | Kind::Action { .. } | Kind::Hint => String::new(),
-                Kind::Script(_) => " — Run Script".to_string(),
+                Kind::Script { .. } => " — Run Script".to_string(),
                 Kind::Clip { .. } | Kind::File { .. } => format!(" — {}", row.action()),
                 Kind::Setting { .. } => format!(" — {}", row.action()),
                 Kind::Brew { .. } if row.action().is_empty() => String::new(),
@@ -2159,7 +2160,7 @@ impl Controller {
                 Kind::Value { .. } if row.id == "units" => Subject::Units,
                 Kind::Value { .. } => Subject::Calc,
                 Kind::Link { .. } => Subject::Link,
-                Kind::Ask { .. } | Kind::Answer { .. } | Kind::Script(_) => Subject::Ask,
+                Kind::Ask { .. } | Kind::Answer { .. } | Kind::Script { .. } => Subject::Ask,
                 Kind::Notice { .. } => Subject::Notice,
                 Kind::Clip { .. } => Subject::Clip,
                 Kind::File { .. } => Subject::File,
@@ -2239,10 +2240,10 @@ impl Controller {
                 self.run_action(act);
                 return;
             }
-            Kind::Script(saved) => {
+            Kind::Script { saved, argument } => {
                 // Hide first; the script may bring another app forward.
                 self.dismiss();
-                scripts::run(saved, event_log);
+                scripts::run(saved, argument, event_log);
                 return;
             }
             Kind::Ask { pending: true, .. } => return, // already asked; a second Return does nothing
@@ -2372,7 +2373,7 @@ impl Controller {
                 let symbol = match kind {
                     Kind::Action { symbol, .. } => symbol,
                     Kind::Ask { .. } => "sparkles",
-                    Kind::Script(_) => "applescript",
+                    Kind::Script { .. } => "applescript",
                     Kind::Hint if row.id == "script:none" => "applescript",
                     Kind::Notice { .. } => "exclamationmark.triangle",
                     Kind::Clip { .. } => "doc.on.clipboard",
@@ -2772,12 +2773,13 @@ fn file_row(hit: &files::Hit) -> Row {
 }
 
 /// Keep the list inside the fixed window.
-fn script_row(saved: scripts::Saved) -> Row {
+fn script_row(saved: scripts::Saved, argument: &str) -> Row {
+    let subtitle = if argument.is_empty() { "Script".to_string() } else { format!("Script · with “{argument}”") };
     Row {
         id: format!("script:{}", saved.alias),
         title: saved.alias.clone(),
-        subtitle: Some("Script".into()),
-        kind: Kind::Script(saved),
+        subtitle: Some(subtitle),
+        kind: Kind::Script { saved, argument: argument.to_string() },
     }
 }
 

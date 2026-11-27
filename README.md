@@ -118,15 +118,15 @@ Off until you switch it on. `brew ripgrep` searches every Homebrew formula and c
 
 ### Scripts
 
-Off until you switch it on. An AppleScript saved under an alias runs when you type the alias: `quitall`, Return. `script` lists the saved ones; Command-K on one offers Show in Finder and Delete.
+Off until you switch it on. An AppleScript saved under an alias runs when you type the alias: `quitall`, Return. Anything typed after the alias goes to the script as item 1 of `argv`, so `quitapp chrome` can hand "chrome" to a script that starts with `on run argv`. `script` lists the saved ones; Command-K on one offers Show in Finder and Delete.
 
-Scripts are written in Settings › Plugins › Scripts, with the assistant you already use for Ask (its default tool). The page is a conversation on the left and the script on the right. Type in the message box and press Return or the arrow in it (Shift-Return starts a new line; the box grows as you type):
+Scripts are written in Settings › Plugins › Scripts, with the assistant you already use for Ask (its default tool). The page opens on the list of your scripts; click one to open it, or New Script. The editor is a conversation on the left and the script on the right. Type in the message box and press Return or the arrow in it (Shift-Return starts a new line; the box grows as you type):
 
 - Say what the script should do, and it appears on the right.
 - After that, each message changes it: a fix is made to the same script, and a different request replaces it. You can also edit the script by hand.
 - Ask for a review ("review it") and the assistant answers in the conversation: what the script does step by step, which apps it controls, anything that deletes, sends or runs shell commands, and whether to change it first.
 
-Above the script, choose a saved one or New Script and give it an alias; **Save** keeps it as `~/.config/rusty-spotlight/scripts/<alias>.applescript`.
+Give it an alias above the script and press **Save**: it is kept as `~/.config/rusty-spotlight/scripts/<alias>.applescript` and the page goes back to the list. A space in the alias becomes a hyphen. Saving an open script under another alias renames it; Delete removes it; All Scripts goes back without saving.
 
 - Nothing an assistant writes is run as it arrives. A script runs only after you saved it, and only when you press Return on its alias.
 - A script is compiled with `osacompile`, without being run, when it is written and again before it is saved; one that doesn't compile isn't saved.

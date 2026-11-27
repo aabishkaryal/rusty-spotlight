@@ -98,8 +98,13 @@ const REMEMBERED: usize = 8;
 /// the message.
 pub fn prompt(code: &str, earlier: &[(bool, String)], message: &str) -> String {
     let mut text = String::from(
-        "You are helping someone make an AppleScript for their Mac, in a conversation. Answer their newest message \
-in one of two ways.\n\
+        "You are helping someone make an AppleScript for their Mac, in a conversation inside Rusty Spotlight, a \
+keyboard launcher. The script will be saved there under an alias: one lower-case word of letters, digits, - and _ \
+(for example quitall). Typing the alias in the launcher and pressing Return runs the script with osascript; \
+anything typed after the alias is passed to `on run argv` as one string, item 1 of argv, and there is no item \
+when nothing was typed. So a script that needs a name or a value takes it from argv rather than asking in a \
+dialog. Script Editor, exporting an app, and the Dock are not involved; never suggest them. If asked what to \
+call it, suggest an alias of that form. Answer their newest message in one of two ways.\n\
 1. If it asks for a script, or for a fix or change to the current one, reply with the whole script inside one \
 fenced block that starts with ```applescript, and at most two plain sentences before it saying what you did. \
 A fix or change keeps everything else in the current script as it is; a different task gets a new script. \
@@ -225,10 +230,29 @@ fn compiler_message(stderr: &str) -> String {
     }
 }
 
-/// Run a saved script. Returns at once; how it ended goes to the log.
-pub fn run(saved: &Saved, log: fn(&str)) {
-    let child = Command::new("/usr/bin/osascript")
-        .arg(&saved.path)
+/// What was typed after `alias`, if `query` is the alias, alone or followed
+/// by words: the words go to the script as its argument.
+pub fn invocation<'a>(alias: &str, query: &'a str) -> Option<&'a str> {
+    let text = query.trim();
+    let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
+    (word.to_lowercase() == alias).then(|| rest.trim())
+}
+
+/// An alias from whatever was typed in the alias field: lower case, with
+/// spaces as hyphens. `None` if that still is not an alias.
+pub fn tidy_alias(typed: &str) -> Option<String> {
+    alias(&typed.split_whitespace().collect::<Vec<_>>().join("-"))
+}
+
+/// Run a saved script, with `argument` as item 1 of its `argv` unless it is
+/// empty. Returns at once; how it ended goes to the log.
+pub fn run(saved: &Saved, argument: &str, log: fn(&str)) {
+    let mut command = Command::new("/usr/bin/osascript");
+    command.arg(&saved.path);
+    if !argument.is_empty() {
+        command.arg(argument);
+    }
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -260,6 +284,16 @@ mod tests {
         assert_eq!(keyword("Script  quit "), Some("quit"));
         assert_eq!(keyword("scripts"), None);
         assert_eq!(keyword("terminal"), None);
+    }
+
+    #[test]
+    fn words_after_an_alias_are_its_argument() {
+        assert_eq!(invocation("quitapp", "quitapp"), Some(""));
+        assert_eq!(invocation("quitapp", " QuitApp  Google Chrome "), Some("Google Chrome"));
+        assert_eq!(invocation("quitapp", "quitapps"), None);
+        assert_eq!(invocation("quitapp", "quit"), None);
+        assert_eq!(tidy_alias(" Quit Apps "), Some("quit-apps".into()));
+        assert_eq!(tidy_alias("a/b"), None);
     }
 
     #[test]

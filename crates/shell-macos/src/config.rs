@@ -202,7 +202,8 @@ grok = ["grok", "-p", "{question}", "--no-subagents"]
 # "script" lists them. They are written in Settings > Plugins > Scripts, in a
 # conversation with the default assistant under [ask]: say what the script
 # should do, ask for changes, ask for a review. They are files in
-# ~/.config/rusty-spotlight/scripts, one per alias.
+# ~/.config/rusty-spotlight/scripts, one per alias. Words typed after an alias
+# reach the script as item 1 of argv ("on run argv").
 # [plugins.scripts]
 # enabled = true
 "##;

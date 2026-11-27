@@ -95,6 +95,10 @@ thread_local! {
     static SCRIPT_PANE: RefCell<Option<ScriptPane>> = const { RefCell::new(None) };
     static SCRIPT_WORK: RefCell<Option<ScriptWork>> = const { RefCell::new(None) };
     static SCRIPT_TIMER: RefCell<Option<Retained<NSTimer>>> = const { RefCell::new(None) };
+    /// The saved scripts as the Scripts page lists them, and the one open in
+    /// the editor (`None`: a new one).
+    static SCRIPT_INDEX: RefCell<Vec<scripts::Saved>> = const { RefCell::new(Vec::new()) };
+    static SCRIPT_OPEN: RefCell<Option<scripts::Saved>> = const { RefCell::new(None) };
     /// The conversation on the Scripts page: who spoke (true: the user) and what was said.
     static SCRIPT_CHAT: RefCell<Vec<(bool, String)>> = const { RefCell::new(Vec::new()) };
 
@@ -233,7 +237,7 @@ define_class!(
         // An agent app has no menu bar, so Command-W and Escape are handled here.
         #[unsafe(method(performKeyEquivalent:))]
         fn perform_key_equivalent(&self, event: &NSEvent) -> bool {
-            self.close_shortcut(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
+            self.close_shortcut(event) || self.edit_shortcut(event) || unsafe { msg_send![super(self), performKeyEquivalent: event] }
         }
 
         #[unsafe(method(cancelOperation:))]
@@ -260,6 +264,26 @@ impl SettingsWindow {
             self.close();
         }
         close
+    }
+
+    /// Copy, paste and the rest come from the Edit menu in an ordinary app.
+    /// There is none here, so the shortcuts are sent on to whatever is
+    /// being edited.
+    fn edit_shortcut(&self, event: &NSEvent) -> bool {
+        let flags = event.modifierFlags() & NSEventModifierFlags::DeviceIndependentFlagsMask;
+        let shifted = NSEventModifierFlags::Command | NSEventModifierFlags::Shift;
+        let key = event.charactersIgnoringModifiers().map(|c| c.to_string().to_lowercase());
+        let action = match (key.as_deref(), flags) {
+            (Some("v"), f) if f == NSEventModifierFlags::Command => sel!(paste:),
+            (Some("c"), f) if f == NSEventModifierFlags::Command => sel!(copy:),
+            (Some("x"), f) if f == NSEventModifierFlags::Command => sel!(cut:),
+            (Some("a"), f) if f == NSEventModifierFlags::Command => sel!(selectAll:),
+            (Some("z"), f) if f == NSEventModifierFlags::Command => sel!(undo:),
+            (Some("z"), f) if f == shifted => sel!(redo:),
+            _ => return false,
+        };
+        let sender: &AnyObject = self;
+        unsafe { NSApplication::sharedApplication(self.mtm()).sendAction_to_from(action, None, Some(sender)) }
     }
 }
 
@@ -397,9 +421,22 @@ define_class!(
             select_plugin(sender.tag());
         }
 
-        #[unsafe(method(scriptPicked:))]
-        fn script_picked(&self, _sender: Option<&AnyObject>) {
-            script_picked();
+        #[unsafe(method(scriptOpen:))]
+        fn script_open(&self, sender: &NSButton) {
+            let saved = SCRIPT_INDEX.with_borrow(|list| list.get(sender.tag() as usize).cloned());
+            if saved.is_some() {
+                script_open(saved);
+            }
+        }
+
+        #[unsafe(method(scriptNew:))]
+        fn script_new(&self, _sender: Option<&AnyObject>) {
+            script_open(None);
+        }
+
+        #[unsafe(method(scriptBack:))]
+        fn script_back(&self, _sender: Option<&AnyObject>) {
+            script_show_index();
         }
 
         #[unsafe(method(scriptSend:))]
@@ -1332,8 +1369,9 @@ fn plugin_pane(index: usize, meta: &crate::plugins::Meta, mtm: MainThreadMarker)
 
 // ---------------------------------------------------------------- scripts page
 
-/// The Scripts page: a conversation with the assistant on the left, and the
-/// script it is about on the right.
+/// The Scripts page. It opens on the list of saved scripts; opening one, or
+/// New Script, shows the editor: a conversation with the assistant on the
+/// left, and the script it is about on the right. Saving returns to the list.
 struct ScriptPane {
     /// The conversation, and the view its bubbles are laid out in.
     chat: Retained<NSScrollView>,
@@ -1348,7 +1386,13 @@ struct ScriptPane {
     /// Where the left column starts and ends, measured from the top.
     top: f64,
     bottom: f64,
-    picker: Retained<NSPopUpButton>,
+    /// The list of saved scripts, shown instead of the editor until one is
+    /// opened: the view it is in, and the view its rows are laid out in.
+    index: Retained<NSView>,
+    index_scroll: Retained<NSScrollView>,
+    index_rows: Retained<NSView>,
+    /// Everything that makes up the editor, to show and hide together.
+    editor: Vec<Retained<NSView>>,
     alias: Retained<NSTextField>,
     code: Retained<NSTextView>,
     buttons: [Retained<NSButton>; 3],
@@ -1365,7 +1409,6 @@ enum ScriptWork {
     Saving { alias: String, code: String, check: std::sync::mpsc::Receiver<Result<(), String>> },
 }
 
-const NEW_SCRIPT: &str = "New Script";
 const CHAT_W: f64 = 272.0;
 const CHAT_HELLO: &str = "Say what the script should do. After that, each message changes the script, or replaces it if you ask for something else. Ask for a review to hear what it does and what could go wrong.";
 
@@ -1375,6 +1418,7 @@ fn text_area(editable: bool, mono: bool, mtm: MainThreadMarker) -> (Retained<NSS
     scroll.setBorderType(NSBorderType::BezelBorder);
     let view = scroll.documentView().and_then(|v| v.downcast::<NSTextView>().ok()).expect("a text view");
     view.setEditable(editable);
+    view.setAllowsUndo(true);
     view.setRichText(false);
     view.setTextContainerInset(NSSize::new(3.0, 5.0));
     let font = if mono {
@@ -1394,11 +1438,6 @@ fn text_area(editable: bool, mono: bool, mtm: MainThreadMarker) -> (Retained<NSS
 fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
     const GAP: f64 = 8.0;
     let (top, bottom) = (f.y, PLUGINS_H - 22.0);
-    let caption = |f: &Form, text: &str, x: f64, y: f64, w: f64| {
-        let l = label(text, 11.0, true, mtm);
-        f.place(&l, x + 1.0, y, w, 14.0);
-    };
-
     // ---- left: the conversation, and the message box under it. Their
     // frames are set by `script_input_layout`, as the box grows.
     let x = 28.0;
@@ -1446,13 +1485,14 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
     // ---- right: which script, the word that runs it, and the script itself.
     let rx = x + CHAT_W + 18.0;
     let rw = PANE_W - 28.0 - rx;
-    caption(f, "Script", rx, top, 170.0);
-    caption(f, "Alias: typing it in the launcher runs the script", rx + 186.0, top, rw - 186.0);
-    let picker = popup(&[NEW_SCRIPT], sel!(scriptPicked:), mtm);
-    f.place(&picker, rx - 2.0, top + 17.0, 176.0, 26.0);
+    let alias_caption = label("Alias: typing it in the launcher runs the script", 11.0, true, mtm);
+    f.place(&alias_caption, rx + 133.0, top, rw - 132.0, 14.0);
+    let back = button("‹ All Scripts", sel!(scriptBack:), mtm);
+    let back_h = back.frame().size.height;
+    f.place(&back, rx, top + 17.0 - (back_h - 26.0) / 2.0, 120.0, back_h);
     let alias = NSTextField::textFieldWithString(&ns(""), mtm);
     alias.setPlaceholderString(Some(&ns("one word, e.g. quitall")));
-    f.place(&alias, rx + 186.0, top + 19.0, rw - 186.0, 22.0);
+    f.place(&alias, rx + 132.0, top + 19.0, rw - 132.0, 22.0);
 
     let delete = button("Delete", sel!(scriptDelete:), mtm);
     let save = button("Save", sel!(scriptSave:), mtm);
@@ -1465,6 +1505,42 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
     f.place(&scroll, rx, code_top, rw, bottom - button_h - GAP - code_top);
     f.y = bottom;
 
+    // ---- the list of saved scripts, over the same area.
+    let iw = PANE_W - 56.0;
+    let index = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+    f.place(&index, x, top, iw, bottom - top);
+    let ih = bottom - top;
+    let heading = label("Your scripts", 13.0, false, mtm);
+    heading.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold })));
+    heading.setFrame(NSRect::new(NSPoint::new(2.0, ih - 22.0), NSSize::new(iw - 140.0, 18.0)));
+    index.addSubview(&heading);
+    let new = button("New Script", sel!(scriptNew:), mtm);
+    let new_h = new.frame().size.height;
+    new.setFrame(NSRect::new(NSPoint::new(iw - 116.0, ih - new_h + 2.0), NSSize::new(116.0, new_h)));
+    index.addSubview(&new);
+    let index_scroll = NSScrollView::initWithFrame(NSScrollView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(iw, ih - new_h - GAP)));
+    index_scroll.setHasVerticalScroller(true);
+    index_scroll.setBorderType(NSBorderType::BezelBorder);
+    index_scroll.setDrawsBackground(false);
+    let index_rows = NSView::initWithFrame(NSView::alloc(mtm), NSRect::ZERO);
+    index_scroll.setDocumentView(Some(&index_rows));
+    index.addSubview(&index_scroll);
+
+    let as_view = |v: &NSView| v.retain();
+    let editor = vec![
+        as_view(&chat),
+        as_view(&input_box),
+        as_view(&placeholder),
+        as_view(&input_scroll),
+        as_view(&send),
+        as_view(&alias_caption),
+        as_view(&back),
+        as_view(&alias),
+        as_view(&delete),
+        as_view(&save),
+        as_view(&scroll),
+    ];
+
     SCRIPT_PANE.set(Some(ScriptPane {
         chat,
         bubbles,
@@ -1475,13 +1551,15 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
         send: send.clone(),
         top,
         bottom,
-        picker,
+        index,
+        index_scroll,
+        index_rows,
+        editor,
         alias,
         code,
         buttons: [send, save, delete],
     }));
-    script_fill_picker(None);
-    script_chat_reset();
+    script_show_index();
 }
 
 /// Size the message box to what is typed in it, between one line and about
@@ -1506,25 +1584,106 @@ fn script_input_layout() {
         place(&p.placeholder, x + 15.0, box_top + 8.0, CHAT_W - 54.0, 17.0);
         place(&p.send, x + CHAT_W - 31.0, p.bottom - 30.0, 26.0, 26.0);
         place(&p.chat, x, p.top, CHAT_W, box_top - 8.0 - p.top);
-        p.placeholder.setHidden(p.input.string().length() > 0);
+        p.placeholder.setHidden(p.input.string().length() > 0 || p.chat.isHidden());
     });
     script_chat_draw();
 }
 
-/// List the saved scripts in the menu and choose `alias`, or New Script.
-fn script_fill_picker(alias: Option<&str>) {
+/// Show the list of saved scripts, read afresh, in place of the editor.
+fn script_show_index() {
+    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
+        return;
+    }
+    let saved = scripts::list();
     SCRIPT_PANE.with_borrow(|pane| {
-        let Some(pane) = pane else { return };
-        pane.picker.removeAllItems();
-        pane.picker.addItemWithTitle(&ns(NEW_SCRIPT));
-        for saved in scripts::list() {
-            pane.picker.addItemWithTitle(&ns(&saved.alias));
+        let Some(p) = pane else { return };
+        let mtm = MainThreadMarker::new().expect("main thread");
+        for view in &p.editor {
+            view.setHidden(true);
         }
-        match alias {
-            Some(alias) => pane.picker.selectItemWithTitle(&ns(alias)),
-            None => pane.picker.selectItemAtIndex(0),
+        p.index.setHidden(false);
+        for old in p.index_rows.subviews().iter() {
+            old.removeFromSuperview();
+        }
+        const ROW: f64 = 52.0;
+        const EDGE: f64 = 8.0;
+        let width = p.index_scroll.contentSize().width;
+        let height = (EDGE + saved.len() as f64 * (ROW + 6.0)).max(p.index_scroll.contentSize().height);
+        p.index_rows.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(width, height)));
+        let t = target();
+        // The view's origin is at the bottom; `top` runs down from the top.
+        let put = |v: &NSView, x: f64, top: f64, w: f64, h: f64| {
+            v.setFrame(NSRect::new(NSPoint::new(x, height - top - h), NSSize::new(w, h)));
+            p.index_rows.addSubview(v);
+        };
+        if saved.is_empty() {
+            let none = label("No scripts yet. New Script starts one: say what it should do, and save it under an alias.", 12.0, true, mtm);
+            none.setAlignment(NSTextAlignment::Center);
+            put(&none, 40.0, height / 2.0 - 16.0, width - 80.0, 32.0);
+        }
+        for (i, script) in saved.iter().enumerate() {
+            let top = EDGE + i as f64 * (ROW + 6.0);
+            let card = rounded_box(10.0, mtm);
+            card.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.06));
+            put(&card, EDGE, top, width - 2.0 * EDGE, ROW);
+            let icon = symbol_view("applescript.fill", 16.0, mtm);
+            icon.setContentTintColor(Some(&NSColor::controlAccentColor()));
+            put(&icon, EDGE + 12.0, top + 14.0, 24.0, 24.0);
+            let name = label(&script.alias, 13.0, false, mtm);
+            name.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold })));
+            put(&name, EDGE + 46.0, top + 8.0, width - 2.0 * EDGE - 110.0, 18.0);
+            // Its first line says what it is, as far as one line can.
+            let code = scripts::read(script).unwrap_or_default();
+            let first = code.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+            let summary = label(first, 11.0, true, mtm);
+            summary.setFont(Some(&NSFont::monospacedSystemFontOfSize_weight(10.5, unsafe { objc2_app_kit::NSFontWeightRegular })));
+            summary.setLineBreakMode(objc2_app_kit::NSLineBreakMode::ByTruncatingTail);
+            summary.setMaximumNumberOfLines(1);
+            put(&summary, EDGE + 46.0, top + 28.0, width - 2.0 * EDGE - 110.0, 15.0);
+            let open = label("Open ›", 11.0, true, mtm);
+            open.setAlignment(NSTextAlignment::Right);
+            put(&open, width - EDGE - 62.0, top + 18.0, 50.0, 15.0);
+            // A clear button over the whole row takes the click.
+            let hit = NSButton::new(mtm);
+            hit.setTitle(&ns(""));
+            hit.setBordered(false);
+            hit.setTransparent(true);
+            hit.setTag(i as NSInteger);
+            unsafe {
+                hit.setTarget(Some(&t));
+                hit.setAction(Some(sel!(scriptOpen:)));
+            }
+            put(&hit, EDGE, top, width - 2.0 * EDGE, ROW);
+        }
+        // The first is at the top, which is the far end of the view.
+        p.index_rows.scrollPoint(NSPoint::new(0.0, height));
+    });
+    SCRIPT_INDEX.set(saved);
+}
+
+/// Open the editor on a saved script, or on a new one, with a fresh
+/// conversation.
+fn script_open(saved: Option<scripts::Saved>) {
+    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
+        return;
+    }
+    SCRIPT_PANE.with_borrow(|pane| {
+        let Some(p) = pane else { return };
+        let code = saved.as_ref().and_then(scripts::read).unwrap_or_default();
+        p.alias.setStringValue(&ns(saved.as_ref().map(|s| s.alias.as_str()).unwrap_or("")));
+        p.code.setString(&ns(&code));
+        p.input.setString(&ns(""));
+        p.index.setHidden(true);
+        for view in &p.editor {
+            view.setHidden(false);
+        }
+        // Typing starts in the message box.
+        if let Some(window) = p.input.window() {
+            window.makeFirstResponder(Some(&p.input));
         }
     });
+    SCRIPT_OPEN.set(saved);
+    script_chat_reset();
 }
 
 // ---- the conversation
@@ -1635,23 +1794,6 @@ fn script_begin(work: ScriptWork, saying: &str) {
     }
 }
 
-/// Another script was chosen: it is shown, and the conversation starts again.
-fn script_picked() {
-    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
-        return;
-    }
-    SCRIPT_PANE.with_borrow(|pane| {
-        let Some(pane) = pane else { return };
-        let chosen = pane.picker.titleOfSelectedItem().map(|t| t.to_string()).unwrap_or_default();
-        let saved = scripts::list().into_iter().find(|s| s.alias == chosen);
-        let code = saved.as_ref().and_then(scripts::read).unwrap_or_default();
-        pane.alias.setStringValue(&ns(saved.as_ref().map(|s| s.alias.as_str()).unwrap_or("")));
-        pane.code.setString(&ns(&code));
-        pane.input.setString(&ns(""));
-    });
-    script_chat_reset();
-}
-
 /// Send what is in the message box to the assistant, with the script as it
 /// stands and the conversation so far. It answers with a script or in words.
 fn script_send() {
@@ -1696,8 +1838,8 @@ fn script_save() {
         return;
     }
     let Some((alias, code)) = script_texts() else { return };
-    let Some(alias) = scripts::alias(&alias) else {
-        script_remind("Give it an alias first: one word of letters, digits, - and _ (and not “script”).");
+    let Some(alias) = scripts::tidy_alias(&alias) else {
+        script_remind("Give it an alias first, top right: one word of letters, digits, - and _ (and not “script”).");
         return;
     };
     if code.is_empty() {
@@ -1712,17 +1854,12 @@ fn script_delete() {
     if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
         return;
     }
-    let chosen = SCRIPT_PANE.with_borrow(|p| p.as_ref().and_then(|p| p.picker.titleOfSelectedItem()).map(|t| t.to_string()));
-    let saved = scripts::list().into_iter().find(|s| Some(&s.alias) == chosen.as_ref());
-    if let Some(saved) = &saved {
-        scripts::delete(saved);
+    // A new one that was never saved is only put aside.
+    if let Some(saved) = SCRIPT_OPEN.take() {
+        scripts::delete(&saved);
         event_log(&format!("script {}: deleted", saved.alias));
     }
-    script_fill_picker(None);
-    script_picked();
-    if let Some(saved) = saved {
-        script_chat_push(false, &format!("Deleted {}.", saved.alias));
-    }
+    script_show_index();
 }
 
 /// What is said about a script that compiles.
@@ -1732,6 +1869,8 @@ fn script_verdict(code: &str) -> String {
 }
 
 fn script_tick() {
+    // Set when a save went through: the page then goes back to the list.
+    let mut saved_now = false;
     // What to say now that the work is done; `None` while it is still going.
     let done: Option<String> = match SCRIPT_WORK.take() {
         None => Some(String::new()),
@@ -1784,10 +1923,15 @@ fn script_tick() {
             Err(_) => Some("It could not be checked, so it was not saved.".to_string()),
             Ok(Err(error)) => Some(format!("Not saved: it does not compile ({error}).")),
             Ok(Ok(())) => match scripts::save(&alias, &code) {
-                Ok(_) => {
+                Ok(path) => {
                     event_log(&format!("script {alias}: saved"));
-                    script_fill_picker(Some(&alias));
-                    Some(format!("Saved. Type {alias} in the launcher to run it."))
+                    // Saved under another alias, it has moved: the old file goes.
+                    if let Some(old) = SCRIPT_OPEN.take().filter(|old| old.alias != alias) {
+                        scripts::delete(&old);
+                    }
+                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path }));
+                    saved_now = true;
+                    Some(String::new())
                 }
                 Err(error) => Some(format!("Not saved: {error}")),
             },
@@ -1802,7 +1946,9 @@ fn script_tick() {
             button.setEnabled(true);
         }
     });
-    if !text.is_empty() {
+    if saved_now {
+        script_show_index();
+    } else if !text.is_empty() {
         script_chat_settle(&text);
     }
 }
@@ -2183,6 +2329,7 @@ pub fn snapshot(controller: &Controller, dir: &str) {
         .collect();
     // RS_SAMPLE_SCRIPT=1 fills the Scripts page with an example, to see it in use.
     if std::env::var_os("RS_SAMPLE_SCRIPT").is_some() {
+        script_open(None);
         SCRIPT_PANE.with_borrow(|pane| {
             let Some(pane) = pane else { return };
             pane.alias.setStringValue(&ns("quitall"));
