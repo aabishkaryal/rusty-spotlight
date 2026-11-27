@@ -1626,9 +1626,29 @@ fn script_show_index() {
             let card = rounded_box(10.0, mtm);
             card.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.06));
             put(&card, EDGE, top, width - 2.0 * EDGE, ROW);
-            let icon = symbol_view("applescript.fill", 16.0, mtm);
-            icon.setContentTintColor(Some(&NSColor::controlAccentColor()));
-            put(&icon, EDGE + 12.0, top + 14.0, 24.0, 24.0);
+            // Its own icon, as the launcher shows it, or the usual one.
+            let own = script.icon.as_deref().map(scripts::icon_named);
+            let file = match &own {
+                Some(scripts::Icon::File(path)) => {
+                    let path = path.to_string_lossy().to_string();
+                    let app = path.ends_with(".app");
+                    (!app).then(|| NSImage::initWithContentsOfFile(<NSImage as objc2::AnyThread>::alloc(), &ns(&path))).flatten().or_else(|| Some(NSWorkspace::sharedWorkspace().iconForFile(&ns(&path))))
+                }
+                _ => None,
+            };
+            if let Some(image) = file {
+                let icon = NSImageView::imageViewWithImage(&image, mtm);
+                icon.setImageScaling(objc2_app_kit::NSImageScaling::ScaleProportionallyUpOrDown);
+                put(&icon, EDGE + 10.0, top + 12.0, 28.0, 28.0);
+            } else {
+                let named = match &own {
+                    Some(scripts::Icon::Symbol(name)) if NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(name), None).is_some() => name.as_str(),
+                    _ => "applescript.fill",
+                };
+                let icon = symbol_view(named, 16.0, mtm);
+                icon.setContentTintColor(Some(&NSColor::controlAccentColor()));
+                put(&icon, EDGE + 12.0, top + 14.0, 24.0, 24.0);
+            }
             let name = label(&script.alias, 13.0, false, mtm);
             name.setFont(Some(&NSFont::systemFontOfSize_weight(13.0, unsafe { objc2_app_kit::NSFontWeightSemibold })));
             put(&name, EDGE + 46.0, top + 8.0, width - 2.0 * EDGE - 110.0, 18.0);
@@ -1926,8 +1946,8 @@ fn script_tick() {
                     if let Some(old) = SCRIPT_OPEN.take().filter(|old| old.alias != alias) {
                         scripts::delete(&old);
                     }
-                    let description = scripts::description(&code);
-                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description }));
+                    let (description, icon) = (scripts::description(&code), scripts::icon(&code));
+                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description, icon }));
                     saved_now = true;
                     Some(String::new())
                 }

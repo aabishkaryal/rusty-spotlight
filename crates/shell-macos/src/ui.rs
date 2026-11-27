@@ -2342,6 +2342,23 @@ impl Controller {
         icon
     }
 
+    /// A script's own icon: the picture in a picture file, or what Finder
+    /// shows for anything else (an app's icon).
+    fn picture(&self, path: &str) -> Retained<NSImage> {
+        if let Some(icon) = self.ivars().icons.borrow().get(path) {
+            return icon.clone();
+        }
+        let lower = path.to_lowercase();
+        let is_picture = ["png", "jpg", "jpeg", "icns", "tiff", "gif", "heic", "pdf", "svg"].iter().any(|e| lower.ends_with(&format!(".{e}")));
+        match is_picture.then(|| NSImage::initWithContentsOfFile(NSImage::alloc(), &ns(path))).flatten() {
+            Some(image) => {
+                self.ivars().icons.borrow_mut().insert(path.to_string(), image.clone());
+                image
+            }
+            None => self.icon(path),
+        }
+    }
+
     /// A System Settings pane's own icon, or System Settings' when it has none.
     fn pane_icon(&self, type_id: &str) -> Retained<NSImage> {
         if type_id.is_empty() {
@@ -2382,6 +2399,13 @@ impl Controller {
             Kind::File { path, .. } => picture(self.icon(path)),
             Kind::Setting { icon, .. } => picture(self.pane_icon(icon)),
             Kind::Clip { icon_path: Some(path), .. } => picture(self.icon(path)),
+            Kind::Script { saved, .. } if saved.icon.is_some() => match scripts::icon_named(saved.icon.as_deref().unwrap_or_default()) {
+                scripts::Icon::File(path) => picture(self.picture(&path.to_string_lossy())),
+                scripts::Icon::Symbol(name) => {
+                    let known = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(&name), None).is_some();
+                    self.symbol_view(if known { &name } else { "applescript" })
+                }
+            },
             Kind::Clip { image: true, id, .. } => {
                 if let Some(image) = self.thumb(id) {
                     picture(image)

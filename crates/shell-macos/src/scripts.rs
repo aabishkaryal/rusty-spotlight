@@ -32,6 +32,8 @@ pub struct Saved {
     pub path: PathBuf,
     /// What it does, in a line: shown under the alias wherever it is listed.
     pub description: String,
+    /// Its `-- icon:` line, when it has one: see `icon`.
+    pub icon: Option<String>,
 }
 
 pub fn folder() -> Option<PathBuf> {
@@ -52,8 +54,8 @@ fn list_in(folder: &Path) -> Vec<Saved> {
         .filter(|p| p.extension().is_some_and(|e| e == EXTENSION))
         .filter_map(|path| {
             let alias = alias(path.file_stem()?.to_str()?)?;
-            let description = std::fs::read_to_string(&path).map(|code| description(&code)).unwrap_or_default();
-            Some(Saved { alias, path, description })
+            let code = std::fs::read_to_string(&path).unwrap_or_default();
+            Some(Saved { alias, path, description: description(&code), icon: icon(&code) })
         })
         .collect();
     saved.sort_by(|a, b| a.alias.cmp(&b.alias));
@@ -64,7 +66,7 @@ fn list_in(folder: &Path) -> Vec<Saved> {
 /// payments panel`), which is where the assistant is asked to say it. A
 /// script without one is described by its first line that does something.
 pub fn description(code: &str) -> String {
-    let mut lines = code.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut lines = code.lines().map(str::trim).filter(|l| !l.is_empty() && icon_line(l).is_none());
     let first = lines.clone().next().unwrap_or("");
     if let Some(comment) = first.strip_prefix("--").or_else(|| first.strip_prefix('#')) {
         let comment = comment.trim_start_matches(['-', '#', '!']).trim();
@@ -77,6 +79,45 @@ pub fn description(code: &str) -> String {
         l.starts_with("--") || l.starts_with('#') || l.starts_with("on run") || l.starts_with("use ") || l.starts_with("end")
     };
     lines.find(|l| !scaffolding(l)).unwrap_or(first).to_string()
+}
+
+/// The value of an `-- icon: …` comment line.
+fn icon_line(line: &str) -> Option<&str> {
+    let comment = line.trim().strip_prefix("--")?.trim();
+    let value = comment.get(..5).filter(|k| k.eq_ignore_ascii_case("icon:")).map(|_| comment[5..].trim())?;
+    (!value.is_empty()).then_some(value)
+}
+
+/// The icon a script asks for, in a comment among its opening ones:
+/// `-- icon: Google Chrome` (that app's icon), `-- icon: creditcard` (an
+/// SF Symbol), or `-- icon: ~/Pictures/eci.png` (a picture).
+pub fn icon(code: &str) -> Option<String> {
+    code.lines().map(str::trim).filter(|l| !l.is_empty()).take_while(|l| l.starts_with("--")).find_map(icon_line).map(str::to_string)
+}
+
+/// What an `icon:` value names.
+#[derive(Debug, PartialEq)]
+pub enum Icon {
+    /// An app, whose icon is used, or a picture file.
+    File(PathBuf),
+    /// An SF Symbol, if there is one by that name.
+    Symbol(String),
+}
+
+pub fn icon_named(value: &str) -> Icon {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    if let Some(rest) = value.strip_prefix("~/") {
+        return Icon::File(home.join(rest));
+    }
+    if value.starts_with('/') {
+        return Icon::File(PathBuf::from(value));
+    }
+    let app = format!("{}.app", value.trim_end_matches(".app"));
+    let folders = [PathBuf::from("/Applications"), PathBuf::from("/System/Applications"), PathBuf::from("/System/Applications/Utilities"), PathBuf::from("/Applications/Utilities"), home.join("Applications")];
+    match folders.iter().map(|f| f.join(&app)).find(|p| p.exists()) {
+        Some(path) => Icon::File(path),
+        None => Icon::Symbol(value.to_string()),
+    }
 }
 
 /// Whether `saved` is one the typed words ask for by what it does: every
@@ -136,6 +177,9 @@ when nothing was typed. So a script that needs a name or a value takes it from a
 dialog. The launcher lists the script by its alias with one line under it saying what it does, and that line is \
 the script's first line: a comment such as `-- Opens the payments panel`, plain words, at most 60 characters, \
 no alias in it. Every script you write starts with that comment; to change what the list shows, change it. \
+A second comment line may set the icon shown beside it: `-- icon: Google Chrome` uses that app's icon, \
+`-- icon: creditcard` an SF Symbol, `-- icon: ~/Pictures/x.png` a picture; add one naming the main app the \
+script controls, and change it when asked for another icon. \
 Script Editor, exporting an app, and the Dock are not involved; never suggest them. If asked what to \
 call it, suggest an alias of that form. Answer their newest message in one of two ways.\n\
 1. If it asks for a script, or for a fix or change to the current one, reply with the whole script inside one \
@@ -339,7 +383,7 @@ mod tests {
         assert_eq!(description("on run argv\n\topen location \"http://x/\"\nend run"), "open location \"http://x/\"");
         assert_eq!(description("--\nuse scripting additions\nreturn 1"), "return 1");
         assert_eq!(description(""), "");
-        let saved = Saved { alias: "ecipayments".into(), path: PathBuf::new(), description: "Opens the payments panel".into() };
+        let saved = Saved { alias: "ecipayments".into(), path: PathBuf::new(), description: "Opens the payments panel".into(), icon: None };
         assert!(described_by(&saved, "payments"));
         assert!(described_by(&saved, "PANEL pay"));
         assert!(!described_by(&saved, "pa"));
@@ -445,5 +489,23 @@ mod tests {
     fn compiler_messages_are_shortened() {
         assert_eq!(compiler_message("/tmp/c.applescript:3: error: Expected “end” but found end of script. (-2741)\n"), "line 3: Expected “end” but found end of script.");
         assert_eq!(compiler_message(""), "does not compile");
+    }
+
+    #[test]
+    fn an_icon_line_sets_the_icon_and_is_not_the_description() {
+        let code = "-- Opens the panel\n-- Icon: Google Chrome\non run argv\nend run";
+        assert_eq!(icon(code).as_deref(), Some("Google Chrome"));
+        assert_eq!(description(code), "Opens the panel");
+        assert_eq!(description("-- icon: creditcard\n-- Pays\n"), "Pays");
+        assert_eq!(icon("on run\n-- icon: x\nend run"), None);
+        assert_eq!(icon("-- icon:\n"), None);
+    }
+
+    #[test]
+    fn an_icon_is_a_file_an_app_or_a_symbol() {
+        assert_eq!(icon_named("/tmp/a.png"), Icon::File(PathBuf::from("/tmp/a.png")));
+        assert!(matches!(icon_named("Finder Is Not Here"), Icon::Symbol(_)));
+        assert!(matches!(icon_named("Calculator"), Icon::File(p) if p.ends_with("Calculator.app")));
+        assert_eq!(icon_named("creditcard"), Icon::Symbol("creditcard".into()));
     }
 }
