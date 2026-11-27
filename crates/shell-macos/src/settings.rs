@@ -1999,13 +1999,50 @@ pub fn snapshot(controller: &Controller, dir: &str) {
     };
     let tabs = [general(mtm), appearance(mtm), plugins(mtm), advanced(mtm)];
     sync_from(&controller.config());
-    for (vc, name) in tabs.iter().zip(["general", "appearance", "plugins", "advanced"]) {
-        save_png(&vc.view(), &format!("settings-{name}.png"));
+    // Each tab on the window's background, in a window that is never shown:
+    // buttons and menus only draw inside one.
+    let hosts: Vec<(Retained<NSBox>, Retained<NSWindow>)> = tabs
+        .iter()
+        .map(|vc| {
+            let view = vc.view();
+            let frame = NSRect::new(NSPoint::ZERO, view.frame().size);
+            let host = rounded_box(0.0, mtm);
+            host.setFillColor(&NSColor::windowBackgroundColor());
+            host.setFrame(frame);
+            view.setFrameOrigin(NSPoint::ZERO);
+            host.addSubview(&view);
+            let window = unsafe {
+                NSWindow::initWithContentRect_styleMask_backing_defer(
+                    NSWindow::alloc(mtm),
+                    frame,
+                    NSWindowStyleMask::Titled,
+                    NSBackingStoreType::Buffered,
+                    true,
+                )
+            };
+            unsafe { window.setReleasedWhenClosed(false) };
+            window.setContentView(Some(&host));
+            (host, window)
+        })
+        .collect();
+    // RS_SAMPLE_SCRIPT=1 fills the Scripts page with an example, to see it in use.
+    if std::env::var_os("RS_SAMPLE_SCRIPT").is_some() {
+        SCRIPT_PANE.with_borrow(|pane| {
+            let Some(pane) = pane else { return };
+            pane.alias.setStringValue(&ns("quitall"));
+            pane.message.setStringValue(&ns("also leave Terminal open"));
+            pane.code.setString(&ns("tell application \"System Events\"\n\tset openApps to name of every application process whose background only is false\nend tell\nrepeat with appName in openApps\n\tif appName is not in {\"Finder\"} then\n\t\ttell application appName to quit\n\tend if\nend repeat"));
+            pane.review.setString(&ns("Lists every app with a window, then asks each one except Finder to quit.\nControls: System Events, and every open app.\nApps with unsaved documents will ask before closing; nothing is deleted.\nSAFE TO RUN"));
+        });
+        script_say("It compiles. Review it, then give it an alias and save it.", false);
+    }
+    for ((host, _), name) in hosts.iter().zip(["general", "appearance", "plugins", "advanced"]) {
+        save_png(host, &format!("settings-{name}.png"));
     }
     // The Plugins tab once per plugin, each with its own settings showing.
     for (i, meta) in crate::plugins::all().enumerate() {
         select_plugin(i as NSInteger);
-        save_png(&tabs[2].view(), &format!("settings-plugin-{}.png", meta.id));
+        save_png(&hosts[2].0, &format!("settings-plugin-{}.png", meta.id));
     }
     if let Some(image) = symbol("magnifyingglass", 14.0) {
         image.setTemplate(true);
