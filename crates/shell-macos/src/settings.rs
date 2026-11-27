@@ -1946,8 +1946,8 @@ fn script_tick() {
                     if let Some(old) = SCRIPT_OPEN.take().filter(|old| old.alias != alias) {
                         scripts::delete(&old);
                     }
-                    let (description, icon) = (scripts::description(&code), scripts::icon(&code));
-                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description, icon }));
+                    let (description, icon, card) = (scripts::description(&code), scripts::icon(&code), scripts::card(&code));
+                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description, icon, card }));
                     saved_now = true;
                     Some(String::new())
                 }
@@ -2375,6 +2375,19 @@ pub fn snapshot(controller: &Controller, dir: &str) {
     for (i, meta) in crate::plugins::all().enumerate() {
         select_plugin(i as NSInteger);
         save_png(&hosts[2].0, &format!("settings-plugin-{}.png", meta.id));
+    }
+    // RS_SAMPLE_CARD=<a card's JSON file> draws that card as the launcher would.
+    if let Some(card) = std::env::var_os("RS_SAMPLE_CARD").and_then(|path| std::fs::read(path).ok()).and_then(|bytes| crate::cards::parse(&bytes)) {
+        let view = crate::cardview::build(&card, 640.0, mtm);
+        let frame = NSRect::new(NSPoint::ZERO, view.frame().size);
+        let host = rounded_box(0.0, mtm);
+        host.setFillColor(&NSColor::windowBackgroundColor());
+        host.setFrame(frame);
+        host.addSubview(&view);
+        let window = unsafe { NSWindow::initWithContentRect_styleMask_backing_defer(NSWindow::alloc(mtm), frame, NSWindowStyleMask::Titled, NSBackingStoreType::Buffered, true) };
+        unsafe { window.setReleasedWhenClosed(false) };
+        window.setContentView(Some(&host));
+        save_png(&host, "card.png");
     }
     if let Some(image) = symbol("magnifyingglass", 14.0) {
         image.setTemplate(true);

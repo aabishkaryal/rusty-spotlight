@@ -33,7 +33,7 @@ use objc2_foundation::{
 };
 
 use crate::hotkey::Mode;
-use crate::{apps, ask, brew, clipboard, config, files, plugins, scripts, store, syssettings};
+use crate::{apps, ask, brew, cards, cardview, clipboard, config, files, plugins, scripts, store, syssettings};
 
 // Sizes in points, measured from Spotlight (docs/REQUIREMENTS.md, section 5.5).
 const PANEL_W: f64 = 640.0;
@@ -279,6 +279,8 @@ enum Kind {
     Notice { path: String },
     /// The tool's answer: Return copies it.
     Answer { tool: String, text: String, height: f64, truncated: bool },
+    /// The card under a script's row (see `cards`). Return on it runs the script.
+    Card { saved: scripts::Saved, argument: String },
     /// A clipboard item. Return puts it back on the clipboard.
     Clip { id: String, pinned: bool, image: bool, icon_path: Option<String> },
     /// A file or folder from Spotlight. Return opens it.
@@ -337,7 +339,7 @@ impl Row {
             Kind::Brew { installed: false, .. } => "Install",
             Kind::Brew { ref homepage, .. } => if homepage.is_empty() { "" } else { "Open Page" },
             Kind::Hint => "",
-            Kind::Script { .. } | Kind::Action { .. } => "Run",
+            Kind::Script { .. } | Kind::Card { .. } | Kind::Action { .. } => "Run",
         }
     }
 
@@ -346,6 +348,7 @@ impl Row {
             Kind::Value { note: Some(_), .. } => 94.0,
             Kind::Value { note: None, .. } => 72.0,
             Kind::Answer { height, .. } => *height,
+            Kind::Card { .. } => cardview::HEIGHT,
             _ => ROW_H,
         }
     }
@@ -423,6 +426,7 @@ pub struct State {
     brew_job: RefCell<Option<brew::Job>>,
     brew_done: RefCell<Option<(bool, String, String)>>,
     brew_timer: RefCell<Option<Retained<NSTimer>>>,
+    card_timer: RefCell<Option<Retained<NSTimer>>>,
     /// System Settings panes and sections, once read; and the read in progress.
     sys_settings: RefCell<Option<Vec<launcher_core::settings::Setting>>>,
     sys_settings_rx: RefCell<Option<std::sync::mpsc::Receiver<Vec<launcher_core::settings::Setting>>>>,
@@ -498,7 +502,7 @@ define_class!(
             // A result card is its own highlight; it gets no selection fill.
             let card = matches!(
                 self.ivars().rows.borrow().get(row as usize).map(|r| &r.kind),
-                Some(Kind::Value { .. } | Kind::Answer { .. })
+                Some(Kind::Value { .. } | Kind::Answer { .. } | Kind::Card { .. })
             );
             view.ivars().card.set(card);
             Some(Retained::into_super(view))
@@ -538,6 +542,11 @@ define_class!(
         #[unsafe(method(brewTick:))]
         fn brew_tick(&self, _timer: Option<&AnyObject>) {
             self.poll_brew();
+        }
+
+        #[unsafe(method(cardTick:))]
+        fn card_tick(&self, _timer: Option<&AnyObject>) {
+            self.poll_cards();
         }
 
         #[unsafe(method(fileTick:))]
@@ -858,6 +867,7 @@ impl Controller {
             brew_job: RefCell::new(None),
             brew_done: RefCell::new(None),
             brew_timer: RefCell::new(None),
+            card_timer: RefCell::new(None),
             sys_settings: RefCell::new(None),
             sys_settings_rx: RefCell::new(None),
             thumbs: RefCell::new(HashMap::new()),
@@ -1441,7 +1451,7 @@ impl Controller {
             self.cancel_files();
             self.app_rows(&query)
         };
-        let rows = within_budget(rows);
+        let rows = within_budget(self.with_card(rows));
         let len = rows.len();
         *s.rows.borrow_mut() = rows;
         if let Some((previous, id)) = kept {
@@ -1571,6 +1581,38 @@ impl Controller {
     }
 
     // ------------------------------------------------------------ scripts
+
+    /// When a script with a card leads the list, its card goes under it.
+    /// The card is fetched now if it is not fresh, and the list is presented
+    /// again when it arrives; an old one shows meanwhile.
+    fn with_card(&self, mut rows: Vec<Row>) -> Vec<Row> {
+        let Some(Kind::Script { saved, argument }) = rows.first().map(|row| row.kind.clone()) else { return rows };
+        let Some(url) = saved.card.clone() else { return rows };
+        if cards::want(&url) {
+            let s = self.ivars();
+            if s.card_timer.borrow().is_none() {
+                let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.15, self, sel!(cardTick:), None, true) };
+                *s.card_timer.borrow_mut() = Some(timer);
+            }
+        }
+        if cards::get(&url).is_some() {
+            rows.insert(1, Row { id: format!("card:{}", saved.alias), title: saved.alias.clone(), subtitle: None, kind: Kind::Card { saved, argument } });
+        }
+        rows
+    }
+
+    fn poll_cards(&self) {
+        let s = self.ivars();
+        let (changed, waiting) = cards::poll();
+        if !waiting {
+            if let Some(timer) = s.card_timer.borrow_mut().take() {
+                timer.invalidate();
+            }
+        }
+        if changed && s.panel.isVisible() && s.actions.borrow().is_none() {
+            self.present_inner(false);
+        }
+    }
 
     fn saved_scripts(&self) -> Vec<scripts::Saved> {
         self.ivars().script_list.borrow_mut().get_or_insert_with(scripts::list).clone()
@@ -1944,7 +1986,7 @@ impl Controller {
             Kind::Setting { .. } => format!("Open {}", row.title),
             Kind::Brew { installed: false, .. } => format!("Install {}", row.title),
             Kind::Brew { .. } => "Open Home Page".to_string(),
-            Kind::Script { saved, .. } => format!("Run {}", saved.alias),
+            Kind::Script { saved, .. } | Kind::Card { saved, .. } => format!("Run {}", saved.alias),
             Kind::Hint | Kind::Action { .. } => return Vec::new(),
         };
         let mut list = vec![action(0, primary, Act::Primary, "return")];
@@ -1995,7 +2037,7 @@ impl Controller {
                 add(format!("Copy “{line}”"), Act::Copy(line), "doc.on.doc");
             }
             Kind::Setting { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
-            Kind::Script { saved, .. } => {
+            Kind::Script { saved, .. } | Kind::Card { saved, .. } => {
                 add("Show in Finder".into(), Act::Reveal(saved.path.to_string_lossy().into_owned()), "folder");
                 add(format!("Delete {}", saved.alias), Act::DeleteScript(saved.clone()), "trash");
             }
@@ -2094,7 +2136,12 @@ impl Controller {
         if len == 0 {
             return;
         }
-        let next = (s.selected.get() as isize + delta).clamp(0, len as isize - 1) as usize;
+        let mut next = (s.selected.get() as isize + delta).clamp(0, len as isize - 1) as usize;
+        // A card is part of the row above it: the selection steps over it.
+        if matches!(s.rows.borrow()[next].kind, Kind::Card { .. }) {
+            let past = next as isize + delta.signum();
+            next = if (0..len as isize).contains(&past) { past as usize } else { s.selected.get() };
+        }
         if next != s.selected.get() {
             s.selected.set(next);
             self.reload();
@@ -2114,7 +2161,7 @@ impl Controller {
                 Kind::Link { .. } => format!(" — {}", row.title),
                 Kind::Ask { pending: false, .. } => format!(" — {}", row.title),
                 Kind::Ask { .. } | Kind::Answer { .. } | Kind::Notice { .. } | Kind::Action { .. } | Kind::Hint => String::new(),
-                Kind::Script { .. } => " — Run Script".to_string(),
+                Kind::Script { .. } | Kind::Card { .. } => " — Run Script".to_string(),
                 Kind::Clip { .. } | Kind::File { .. } => format!(" — {}", row.action()),
                 Kind::Setting { .. } => format!(" — {}", row.action()),
                 Kind::Brew { .. } if row.action().is_empty() => String::new(),
@@ -2180,7 +2227,7 @@ impl Controller {
                 Kind::Value { .. } if row.id == "units" => Subject::Units,
                 Kind::Value { .. } => Subject::Calc,
                 Kind::Link { .. } => Subject::Link,
-                Kind::Ask { .. } | Kind::Answer { .. } | Kind::Script { .. } => Subject::Ask,
+                Kind::Ask { .. } | Kind::Answer { .. } | Kind::Script { .. } | Kind::Card { .. } => Subject::Ask,
                 Kind::Notice { .. } => Subject::Notice,
                 Kind::Clip { .. } => Subject::Clip,
                 Kind::File { .. } => Subject::File,
@@ -2260,7 +2307,7 @@ impl Controller {
                 self.run_action(act);
                 return;
             }
-            Kind::Script { saved, argument } => {
+            Kind::Script { saved, argument } | Kind::Card { saved, argument } => {
                 // Hide first; the script may bring another app forward.
                 self.dismiss();
                 scripts::run(saved, argument, event_log);
@@ -2417,7 +2464,7 @@ impl Controller {
                 let symbol = match kind {
                     Kind::Action { symbol, .. } => symbol,
                     Kind::Ask { .. } => "sparkles",
-                    Kind::Script { .. } => "applescript",
+                    Kind::Script { .. } | Kind::Card { .. } => "applescript",
                     Kind::Hint if row.id == "script:none" => "applescript",
                     Kind::Notice { .. } => "exclamationmark.triangle",
                     Kind::Clip { .. } => "doc.on.clipboard",
@@ -2681,6 +2728,10 @@ impl Controller {
         }
         if let Kind::Answer { tool, text, truncated, .. } = &row.kind {
             return self.answer_card(row, tool, text, *truncated);
+        }
+        if let Kind::Card { saved, .. } = &row.kind {
+            let card = saved.card.as_deref().and_then(cards::get).unwrap_or_default();
+            return cardview::build(&card, PANEL_W, self.mtm());
         }
         let mtm = self.mtm();
         let cell = NSView::initWithFrame(

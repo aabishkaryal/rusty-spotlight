@@ -11,6 +11,8 @@
 mod apps;
 mod ask;
 mod brew;
+mod cards;
+mod cardview;
 mod clipboard;
 mod config;
 mod files;

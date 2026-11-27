@@ -34,6 +34,8 @@ pub struct Saved {
     pub description: String,
     /// Its `-- icon:` line, when it has one: see `icon`.
     pub icon: Option<String>,
+    /// Its `-- card:` line, when it has one: see `card`.
+    pub card: Option<String>,
 }
 
 pub fn folder() -> Option<PathBuf> {
@@ -55,7 +57,7 @@ fn list_in(folder: &Path) -> Vec<Saved> {
         .filter_map(|path| {
             let alias = alias(path.file_stem()?.to_str()?)?;
             let code = std::fs::read_to_string(&path).unwrap_or_default();
-            Some(Saved { alias, path, description: description(&code), icon: icon(&code) })
+            Some(Saved { alias, path, description: description(&code), icon: icon(&code), card: card(&code) })
         })
         .collect();
     saved.sort_by(|a, b| a.alias.cmp(&b.alias));
@@ -66,7 +68,7 @@ fn list_in(folder: &Path) -> Vec<Saved> {
 /// payments panel`), which is where the assistant is asked to say it. A
 /// script without one is described by its first line that does something.
 pub fn description(code: &str) -> String {
-    let mut lines = code.lines().map(str::trim).filter(|l| !l.is_empty() && icon_line(l).is_none());
+    let mut lines = code.lines().map(str::trim).filter(|l| !l.is_empty() && !is_tag(l));
     let first = lines.clone().next().unwrap_or("");
     if let Some(comment) = first.strip_prefix("--").or_else(|| first.strip_prefix('#')) {
         let comment = comment.trim_start_matches(['-', '#', '!']).trim();
@@ -81,18 +83,35 @@ pub fn description(code: &str) -> String {
     lines.find(|l| !scaffolding(l)).unwrap_or(first).to_string()
 }
 
-/// The value of an `-- icon: …` comment line.
-fn icon_line(line: &str) -> Option<&str> {
+/// The value of a `-- <key>: …` comment line, `key` being `icon` or `card`.
+fn tag_line<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let comment = line.trim().strip_prefix("--")?.trim();
-    let value = comment.get(..5).filter(|k| k.eq_ignore_ascii_case("icon:")).map(|_| comment[5..].trim())?;
+    let n = key.len();
+    let named = comment.get(..n).is_some_and(|k| k.eq_ignore_ascii_case(key)) && comment[n..].starts_with(':');
+    let value = named.then(|| comment[n + 1..].trim())?;
     (!value.is_empty()).then_some(value)
+}
+
+/// Whether a comment line sets something rather than describing the script.
+fn is_tag(line: &str) -> bool {
+    tag_line(line, "icon").is_some() || tag_line(line, "card").is_some()
+}
+
+fn tag(code: &str, key: &str) -> Option<String> {
+    code.lines().map(str::trim).filter(|l| !l.is_empty()).take_while(|l| l.starts_with("--")).find_map(|l| tag_line(l, key)).map(str::to_string)
 }
 
 /// The icon a script asks for, in a comment among its opening ones:
 /// `-- icon: Google Chrome` (that app's icon), `-- icon: creditcard` (an
 /// SF Symbol), or `-- icon: ~/Pictures/eci.png` (a picture).
 pub fn icon(code: &str) -> Option<String> {
-    code.lines().map(str::trim).filter(|l| !l.is_empty()).take_while(|l| l.starts_with("--")).find_map(icon_line).map(str::to_string)
+    tag(code, "icon")
+}
+
+/// The address of a script's card, from `-- card: https://…` among its
+/// opening comments: see `cards`.
+pub fn card(code: &str) -> Option<String> {
+    tag(code, "card")
 }
 
 /// What an `icon:` value names.
@@ -383,7 +402,7 @@ mod tests {
         assert_eq!(description("on run argv\n\topen location \"http://x/\"\nend run"), "open location \"http://x/\"");
         assert_eq!(description("--\nuse scripting additions\nreturn 1"), "return 1");
         assert_eq!(description(""), "");
-        let saved = Saved { alias: "ecipayments".into(), path: PathBuf::new(), description: "Opens the payments panel".into(), icon: None };
+        let saved = Saved { alias: "ecipayments".into(), path: PathBuf::new(), description: "Opens the payments panel".into(), icon: None, card: None };
         assert!(described_by(&saved, "payments"));
         assert!(described_by(&saved, "PANEL pay"));
         assert!(!described_by(&saved, "pa"));
@@ -499,6 +518,11 @@ mod tests {
         assert_eq!(description("-- icon: creditcard\n-- Pays\n"), "Pays");
         assert_eq!(icon("on run\n-- icon: x\nend run"), None);
         assert_eq!(icon("-- icon:\n"), None);
+        let code = "-- Opens the panel\n-- icon: banknote\n-- card: http://10.0.0.1:8090/summary.json\non run\nend run";
+        assert_eq!(card(code).as_deref(), Some("http://10.0.0.1:8090/summary.json"));
+        assert_eq!(icon(code).as_deref(), Some("banknote"));
+        assert_eq!(description("-- card: http://a/b\n-- Pays\n"), "Pays");
+        assert_eq!(card("-- cardboard: x\n"), None);
     }
 
     #[test]

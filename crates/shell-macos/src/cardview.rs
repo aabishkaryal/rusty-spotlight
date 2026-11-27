@@ -1,0 +1,222 @@
+//! How a card (see `cards`) is drawn under its script's row: the headline,
+//! a line of text, the figures, and the chart.
+
+use std::rc::Rc;
+
+use block2::RcBlock;
+use objc2::rc::Retained;
+use objc2::runtime::Bool;
+use objc2::{MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSBezierPath, NSBox, NSBoxType, NSColor, NSFont, NSFontWeightBold, NSFontWeightSemibold, NSImage, NSImageView, NSLineBreakMode, NSTextAlignment, NSTextField, NSView,
+};
+use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+use crate::cards::{self, Card, Chart};
+
+/// The height of a card's row.
+pub const HEIGHT: f64 = 324.0;
+/// The table insets its cells by this much; see `Controller::cell`.
+const CELL_INSET: f64 = 5.5;
+/// Room at the chart's left for the value axis.
+const GUTTER: f64 = 42.0;
+
+fn label(text: &str, size: f64, color: &NSColor, mtm: MainThreadMarker) -> Retained<NSTextField> {
+    let label = NSTextField::labelWithString(&NSString::from_str(text), mtm);
+    label.setFont(Some(&NSFont::systemFontOfSize(size)));
+    label.setTextColor(Some(color));
+    label.setLineBreakMode(NSLineBreakMode::ByTruncatingTail);
+    label
+}
+
+fn place(view: &NSView, parent: &NSView, x: f64, y: f64, w: f64, h: f64) {
+    view.setFrame(NSRect::new(NSPoint::new(x, y), NSSize::new(w, h)));
+    parent.addSubview(view);
+}
+
+fn line_color(style: &str) -> Retained<NSColor> {
+    match style {
+        "main" | "dotted" => NSColor::systemBlueColor(),
+        _ => NSColor::secondaryLabelColor(),
+    }
+}
+
+/// The card as a table cell `width` wide and `HEIGHT` tall.
+pub fn build(card: &Card, width: f64, mtm: MainThreadMarker) -> Retained<NSView> {
+    let cell = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(width, HEIGHT)));
+    let frame = NSRect::new(NSPoint::new(18.0 - CELL_INSET, 4.0), NSSize::new(width - 36.0, HEIGHT - 8.0));
+    let backing = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
+    backing.setBoxType(NSBoxType::Custom);
+    backing.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
+    backing.setCornerRadius(20.0);
+    backing.setBorderWidth(1.0);
+    backing.setBorderColor(&NSColor::labelColor().colorWithAlphaComponent(0.14));
+    backing.setFillColor(&NSColor::labelColor().colorWithAlphaComponent(0.07));
+    cell.addSubview(&backing);
+
+    let (x0, w) = (frame.origin.x + 18.0, frame.size.width - 36.0);
+    let top = frame.origin.y + frame.size.height;
+    let (primary, secondary, tertiary) = (NSColor::labelColor(), NSColor::secondaryLabelColor(), NSColor::tertiaryLabelColor());
+
+    // ---- the headline, a few words beside it, and how old it is
+    let title = label(&card.title, 26.0, &primary, mtm);
+    title.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(26.0, unsafe { NSFontWeightBold })));
+    title.sizeToFit();
+    let title_w = title.frame().size.width.min(w * 0.6);
+    place(&title, &cell, x0, top - 47.0, title_w, 32.0);
+    let updated_w = if card.updated.is_empty() { 0.0 } else { 130.0 };
+    place(&label(&card.note, 12.0, &secondary, mtm), &cell, x0 + title_w + 8.0, top - 42.0, w - title_w - 8.0 - updated_w, 16.0);
+    if !card.updated.is_empty() {
+        let updated = label(&format!("updated {}", card.updated), 10.0, &tertiary, mtm);
+        updated.setAlignment(NSTextAlignment::Right);
+        place(&updated, &cell, x0 + w - updated_w, top - 28.0, updated_w, 13.0);
+    }
+    place(&label(&card.text, 12.0, &primary, mtm), &cell, x0, top - 68.0, w, 16.0);
+
+    // ---- up to three figures, side by side
+    let mut under = top - 76.0;
+    if !card.stats.is_empty() {
+        let column = w / 3.0;
+        for (i, stat) in card.stats.iter().enumerate() {
+            let x = x0 + i as f64 * column;
+            place(&label(&stat.label, 11.0, &secondary, mtm), &cell, x, top - 94.0, column - 10.0, 14.0);
+            let tone = match stat.tone.as_str() {
+                "up" => NSColor::systemGreenColor(),
+                "down" => NSColor::systemRedColor(),
+                _ => primary.clone(),
+            };
+            let value = label(&stat.value, 15.0, &tone, mtm);
+            value.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(15.0, unsafe { NSFontWeightSemibold })));
+            place(&value, &cell, x, top - 115.0, column - 10.0, 20.0);
+            place(&label(&stat.note, 11.0, &secondary, mtm), &cell, x, top - 131.0, column - 10.0, 14.0);
+        }
+        under = top - 139.0;
+    }
+
+    // ---- the chart: a key, the value axis, the plot, and the labels under it
+    let Some(chart) = card.chart.as_ref() else { return cell };
+    let bottom = frame.origin.y + 12.0;
+    let mut x = x0;
+    let mut key = |text: String, color: &NSColor| {
+        let entry = label(&text, 10.0, color, mtm);
+        entry.sizeToFit();
+        let entry_w = entry.frame().size.width;
+        if x + entry_w <= x0 + w {
+            place(&entry, &cell, x, under - 14.0, entry_w, 13.0);
+            x += entry_w + 12.0;
+        }
+    };
+    for series in &chart.series {
+        let mark = match series.style.as_str() {
+            "dashed" => "╌",
+            "dotted" => "┈",
+            _ => "━",
+        };
+        key(format!("{mark} {}", series.name), &line_color(&series.style));
+    }
+    if chart.band.is_some() {
+        key("■ usual range".to_string(), &tertiary);
+    }
+
+    let plot = NSRect::new(NSPoint::new(x0 + GUTTER, bottom + 16.0), NSSize::new(w - GUTTER, under - 22.0 - (bottom + 16.0)));
+    if plot.size.height < 30.0 {
+        return cell;
+    }
+    let (step, edge) = cards::scale(chart.top());
+    let mut value = step;
+    while value <= edge {
+        let y = plot.origin.y + 1.0 + value / edge * (plot.size.height - 2.0);
+        let tick = label(&cards::axis_label(&chart.prefix, value), 10.0, &tertiary, mtm);
+        tick.setAlignment(NSTextAlignment::Right);
+        place(&tick, &cell, x0, y - 7.0, GUTTER - 6.0, 13.0);
+        value += step;
+    }
+    let count = chart.labels.len();
+    for (i, text) in chart.labels.iter().enumerate() {
+        let at = if count > 1 { i as f64 / (count - 1) as f64 } else { 0.5 };
+        let tick = label(text, 10.0, &tertiary, mtm);
+        // The first and last stay inside the plot; the rest are centred on their point.
+        let (x, align) = match i {
+            0 if count > 1 => (plot.origin.x, NSTextAlignment::Left),
+            i if count > 1 && i == count - 1 => (plot.origin.x + plot.size.width - 40.0, NSTextAlignment::Right),
+            _ => (plot.origin.x + at * plot.size.width - 20.0, NSTextAlignment::Center),
+        };
+        tick.setAlignment(align);
+        place(&tick, &cell, x, bottom, 40.0, 13.0);
+    }
+    let image = NSImageView::imageViewWithImage(&plot_image(Rc::new(chart.clone()), plot.size), mtm);
+    place(&image, &cell, plot.origin.x, plot.origin.y, plot.size.width, plot.size.height);
+    cell
+}
+
+/// The plot itself: gridlines, the shaded range, and each series. Drawn
+/// when shown, so its colours follow the appearance.
+fn plot_image(chart: Rc<Chart>, size: NSSize) -> Retained<NSImage> {
+    let draw = RcBlock::new(move |rect: NSRect| -> Bool {
+        let (w, h) = (rect.size.width, rect.size.height);
+        let n = chart.len().max(2);
+        let (step, edge) = cards::scale(chart.top());
+        let x = |i: usize| i as f64 / (n - 1) as f64 * w;
+        let y = |v: f64| 1.0 + (v / edge).clamp(0.0, 1.0) * (h - 2.0);
+
+        NSColor::labelColor().colorWithAlphaComponent(0.10).setStroke();
+        let mut value = 0.0;
+        while value <= edge {
+            let line = NSBezierPath::bezierPath();
+            let at = y(value).floor() + 0.5;
+            line.moveToPoint(NSPoint::new(0.0, at));
+            line.lineToPoint(NSPoint::new(w, at));
+            line.setLineWidth(1.0);
+            line.stroke();
+            value += step;
+        }
+
+        if let Some(band) = chart.band.as_ref() {
+            let m = band.low.len().min(band.high.len()).min(n);
+            if m >= 2 {
+                let area = NSBezierPath::bezierPath();
+                area.moveToPoint(NSPoint::new(x(0), y(band.low[0])));
+                (1..m).for_each(|i| area.lineToPoint(NSPoint::new(x(i), y(band.low[i]))));
+                (0..m).rev().for_each(|i| area.lineToPoint(NSPoint::new(x(i), y(band.high[i]))));
+                area.closePath();
+                NSColor::labelColor().colorWithAlphaComponent(0.09).setFill();
+                area.fill();
+            }
+        }
+
+        // The main line last, so it lies over the others.
+        let mut order: Vec<_> = chart.series.iter().collect();
+        order.sort_by_key(|s| s.style == "main");
+        for series in order {
+            let points: Vec<NSPoint> =
+                series.values.iter().take(n).enumerate().filter_map(|(i, v)| v.filter(|v| v.is_finite()).map(|v| NSPoint::new(x(i), y(v)))).collect();
+            let Some((first, rest)) = points.split_first() else { continue };
+            let path = NSBezierPath::bezierPath();
+            path.moveToPoint(*first);
+            rest.iter().for_each(|p| path.lineToPoint(*p));
+            let main = series.style == "main";
+            path.setLineWidth(if main { 2.0 } else { 1.2 });
+            path.setLineJoinStyle(objc2_app_kit::NSLineJoinStyle::Round);
+            let dash: Option<[f64; 2]> = match series.style.as_str() {
+                "dashed" => Some([4.0, 3.0]),
+                "dotted" => Some([1.5, 3.5]),
+                _ => None,
+            };
+            if let Some(dash) = dash {
+                unsafe { path.setLineDash_count_phase(dash.as_ptr(), 2, 0.0) };
+            }
+            let color = line_color(&series.style);
+            color.setStroke();
+            path.stroke();
+            if main {
+                let end = points[points.len() - 1];
+                let dot = NSBezierPath::bezierPath();
+                dot.appendBezierPathWithOvalInRect(NSRect::new(NSPoint::new((end.x - 3.5).min(w - 7.0), (end.y - 3.5).clamp(0.0, h - 7.0)), NSSize::new(7.0, 7.0)));
+                color.setFill();
+                dot.fill();
+            }
+        }
+        Bool::YES
+    });
+    NSImage::imageWithSize_flipped_drawingHandler(size, false, &draw)
+}
