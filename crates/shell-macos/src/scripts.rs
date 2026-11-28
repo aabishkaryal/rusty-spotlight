@@ -36,6 +36,9 @@ pub struct Saved {
     pub icon: Option<String>,
     /// Its `-- card:` line, when it has one: see `card`.
     pub card: Option<String>,
+    /// Its `-- return: card` line: Return keeps its card open in a window
+    /// rather than running it. See `keeps`.
+    pub keep: bool,
 }
 
 pub fn folder() -> Option<PathBuf> {
@@ -57,7 +60,7 @@ fn list_in(folder: &Path) -> Vec<Saved> {
         .filter_map(|path| {
             let alias = alias(path.file_stem()?.to_str()?)?;
             let code = std::fs::read_to_string(&path).unwrap_or_default();
-            Some(Saved { alias, path, description: description(&code), icon: icon(&code), card: card(&code) })
+            Some(Saved { alias, path, description: description(&code), icon: icon(&code), card: card(&code), keep: keeps(&code) })
         })
         .collect();
     saved.sort_by(|a, b| a.alias.cmp(&b.alias));
@@ -83,7 +86,8 @@ pub fn description(code: &str) -> String {
     lines.find(|l| !scaffolding(l)).unwrap_or(first).to_string()
 }
 
-/// The value of a `-- <key>: …` comment line, `key` being `icon` or `card`.
+/// The value of a `-- <key>: …` comment line, `key` being `icon`, `card` or
+/// `return`.
 fn tag_line<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     let comment = line.trim().strip_prefix("--")?.trim();
     let n = key.len();
@@ -94,7 +98,7 @@ fn tag_line<'a>(line: &'a str, key: &str) -> Option<&'a str> {
 
 /// Whether a comment line sets something rather than describing the script.
 fn is_tag(line: &str) -> bool {
-    tag_line(line, "icon").is_some() || tag_line(line, "card").is_some()
+    ["icon", "card", "return"].iter().any(|key| tag_line(line, key).is_some())
 }
 
 fn tag(code: &str, key: &str) -> Option<String> {
@@ -185,6 +189,13 @@ pub fn delete(saved: &Saved) {
     }
 }
 
+/// Whether Return on the script keeps its card open in a window instead of
+/// running it: `-- return: card` among its opening comments, on a script
+/// that has a card. Running it is then one of its Command-K actions.
+pub fn keeps(code: &str) -> bool {
+    card(code).is_some() && tag(code, "return").is_some_and(|value| value.eq_ignore_ascii_case("card"))
+}
+
 /// The card program a `-- card:` line names, if it names one.
 pub fn card_program(card: Option<&str>) -> Option<String> {
     match crate::cards::source(card?) {
@@ -220,7 +231,9 @@ is typed, before Return. Add one only when they ask to see information in the la
 `-- card: disk.sh` names a card program instead: a file you write that prints that JSON, for figures no \
 address serves (a command's output, a file, an API that needs a key). The launcher runs the program by itself, \
 with no arguments, whenever the row leads the list, at most once a minute, and stops it after 10 seconds; the \
-script is not run for the card. So a card program only reads, never changes anything, is quick, and prints \
+script is not run for the card. Clicking the card keeps it open in a window of its own, brought up to date every \
+five seconds; a further comment line `-- return: card` makes Return do that too, for a script that is mostly its \
+card, and running the script is then one of its Command-K actions. So a card program only reads, never changes anything, is quick, and prints \
 nothing but the JSON. It starts with a #! line; prefer /bin/sh or /bin/zsh with what every Mac has (curl, awk, \
 sed, plutil, `osascript -l JavaScript`), and use python3 or jq only if they say they have it. Never write a \
 password or key into it: read one from the keychain with `security find-generic-password -w -s NAME` and say \
@@ -466,7 +479,7 @@ mod tests {
         assert_eq!(description("on run argv\n\topen location \"http://x/\"\nend run"), "open location \"http://x/\"");
         assert_eq!(description("--\nuse scripting additions\nreturn 1"), "return 1");
         assert_eq!(description(""), "");
-        let saved = Saved { alias: "maildigest".into(), path: PathBuf::new(), description: "Opens the mail digest".into(), icon: None, card: None };
+        let saved = Saved { alias: "maildigest".into(), path: PathBuf::new(), description: "Opens the mail digest".into(), icon: None, card: None, keep: false };
         assert!(described_by(&saved, "digest"));
         assert!(described_by(&saved, "MAIL dig"));
         assert!(!described_by(&saved, "di"));
@@ -594,6 +607,11 @@ mod tests {
         assert_eq!(icon(code).as_deref(), Some("banknote"));
         assert_eq!(description("-- card: http://a/b\n-- Pays\n"), "Pays");
         assert_eq!(card("-- cardboard: x\n"), None);
+        // Return keeps the card open only when asked to, and only with a card.
+        assert!(!keeps(code));
+        assert!(keeps("-- Shows it\n-- card: disk.sh\n-- return: card\nreturn 1"));
+        assert!(!keeps("-- Shows it\n-- return: card\nreturn 1"));
+        assert_eq!(description("-- return: card\n-- Pays\n"), "Pays");
     }
 
     #[test]

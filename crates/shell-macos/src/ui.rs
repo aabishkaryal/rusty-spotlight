@@ -317,6 +317,8 @@ enum Act {
     DeleteScript(scripts::Saved),
     /// Open the script's card in a window of its own, kept up to date.
     KeepCard(scripts::Saved),
+    /// Run a script whose Return keeps its card open instead.
+    RunScript(scripts::Saved, String),
 }
 
 /// One presented row. Return, click and the completion all act on this, never
@@ -341,7 +343,7 @@ impl Row {
             Kind::Brew { installed: false, .. } => "Install",
             Kind::Brew { ref homepage, .. } => if homepage.is_empty() { "" } else { "Open Page" },
             Kind::Hint => "",
-            Kind::Card { .. } => "Keep Open",
+            Kind::Card { .. } | Kind::Script { saved: scripts::Saved { keep: true, .. }, .. } => "Keep Open",
             Kind::Script { .. } | Kind::Action { .. } => "Run",
         }
     }
@@ -1992,6 +1994,7 @@ impl Controller {
             Kind::Setting { .. } => format!("Open {}", row.title),
             Kind::Brew { installed: false, .. } => format!("Install {}", row.title),
             Kind::Brew { .. } => "Open Home Page".to_string(),
+            Kind::Script { saved, .. } if saved.keep => "Keep Card Open".to_string(),
             Kind::Script { saved, .. } => format!("Run {}", saved.alias),
             Kind::Card { .. } => "Keep Card Open".to_string(),
             Kind::Hint | Kind::Action { .. } => return Vec::new(),
@@ -2045,8 +2048,11 @@ impl Controller {
             }
             Kind::Setting { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
             Kind::Script { saved, .. } | Kind::Card { saved, .. } => {
-                if matches!(row.kind, Kind::Script { .. }) && saved.card.is_some() {
-                    add("Keep Card Open".into(), Act::KeepCard(saved.clone()), "macwindow.on.rectangle");
+                // Whichever of the two Return does not do.
+                match &row.kind {
+                    Kind::Script { argument, .. } if saved.keep => add(format!("Run {}", saved.alias), Act::RunScript(saved.clone(), argument.clone()), "play"),
+                    Kind::Script { .. } if saved.card.is_some() => add("Keep Card Open".into(), Act::KeepCard(saved.clone()), "macwindow.on.rectangle"),
+                    _ => {}
                 }
                 add("Show in Finder".into(), Act::Reveal(saved.path.to_string_lossy().into_owned()), "folder");
                 add(format!("Delete {}", saved.alias), Act::DeleteScript(saved.clone()), "trash");
@@ -2120,6 +2126,10 @@ impl Controller {
                 clipboard::clear_unpinned();
                 self.present_inner(false);
             }
+            Act::RunScript(saved, argument) => {
+                self.dismiss();
+                scripts::run(saved, argument, event_log);
+            }
             Act::KeepCard(saved) => {
                 self.dismiss();
                 if let Some(named) = saved.card.as_deref() {
@@ -2177,6 +2187,7 @@ impl Controller {
                 Kind::Link { .. } => format!(" — {}", row.title),
                 Kind::Ask { pending: false, .. } => format!(" — {}", row.title),
                 Kind::Ask { .. } | Kind::Answer { .. } | Kind::Notice { .. } | Kind::Action { .. } | Kind::Hint => String::new(),
+                Kind::Script { saved, .. } if saved.keep => " — Keep Card Open".to_string(),
                 Kind::Script { .. } | Kind::Card { .. } => " — Run Script".to_string(),
                 Kind::Clip { .. } | Kind::File { .. } => format!(" — {}", row.action()),
                 Kind::Setting { .. } => format!(" — {}", row.action()),
@@ -2323,7 +2334,7 @@ impl Controller {
                 self.run_action(act);
                 return;
             }
-            Kind::Card { saved, .. } => {
+            Kind::Card { saved, .. } | Kind::Script { saved: saved @ scripts::Saved { keep: true, .. }, .. } => {
                 // The card stays, in a window of its own that keeps up to date.
                 self.dismiss();
                 if let Some(named) = saved.card.as_deref() {

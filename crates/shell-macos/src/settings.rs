@@ -1971,7 +1971,7 @@ fn script_tick() {
                             event_log(&format!("script {alias}: card program {name} not saved: {error}"));
                         }
                     }
-                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description, icon, card }));
+                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description, icon, card, keep: scripts::keeps(&code) }));
                     saved_now = true;
                     Some(String::new())
                 }
