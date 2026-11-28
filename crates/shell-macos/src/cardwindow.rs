@@ -51,7 +51,7 @@ pub fn open(title: &str, named: &str, mtm: MainThreadMarker) {
     panel.setFloatingPanel(true);
     panel.setHidesOnDeactivate(false);
     panel.setMovableByWindowBackground(true);
-    panel.setContentMinSize(NSSize::new(420.0, 60.0));
+    panel.setContentMinSize(NSSize::new(240.0, 60.0));
     panel.center();
     let mut window = Open { named: named.to_string(), panel, shown: None, drawn: None };
     draw(&mut window, mtm);
