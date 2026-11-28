@@ -60,7 +60,12 @@ fn line_color(style: &str) -> Retained<NSColor> {
 
 /// The card as a table cell `width` wide and `height(card)` tall.
 pub fn build(card: &Card, width: f64, mtm: MainThreadMarker) -> Retained<NSView> {
-    let tall = height(card);
+    build_tall(card, width, height(card), mtm)
+}
+
+/// The card `width` wide and `tall` high: a chart takes whatever room is
+/// left under the figures.
+pub fn build_tall(card: &Card, width: f64, tall: f64, mtm: MainThreadMarker) -> Retained<NSView> {
     let cell = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(width, tall)));
     // The same edges and corners as the selected row's highlight above it.
     let frame = NSRect::new(NSPoint::new(9.0 - CELL_INSET, 4.0), NSSize::new(width - 18.0, tall - 8.0));
