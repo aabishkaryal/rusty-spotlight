@@ -348,7 +348,7 @@ impl Row {
             Kind::Value { note: Some(_), .. } => 94.0,
             Kind::Value { note: None, .. } => 72.0,
             Kind::Answer { height, .. } => *height,
-            Kind::Card { .. } => cardview::HEIGHT,
+            Kind::Card { saved, .. } => cardview::height(&saved.card.as_deref().and_then(cards::get).unwrap_or_default()),
             _ => ROW_H,
         }
     }

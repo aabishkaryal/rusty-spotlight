@@ -1,12 +1,16 @@
-//! Cards: a summary a script's row shows under itself. The script names an
-//! address in a `-- card: https://…/summary.json` comment; the launcher
-//! fetches it when the script leads the list and draws what it says: a
-//! headline, a line of text, up to three figures and one line chart. The
-//! script itself is not run for this.
+//! Cards: a summary a script's row shows under itself. The script names
+//! where it comes from in a `-- card:` comment: a web address
+//! (`https://…/summary.json`) or a card program (`disk.sh`, a file in
+//! `~/.config/rusty-spotlight/cards` that prints the same JSON). The launcher
+//! fetches the one or runs the other when the script leads the list and
+//! draws what it says: a headline, a line of text, up to three figures and
+//! one line chart. The script itself is not run for this.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::process::Command;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
@@ -16,6 +20,8 @@ use serde::Deserialize;
 /// A card is fetched again once it is this old.
 const FRESH: Duration = Duration::from_secs(60);
 const MAX_BYTES: usize = 256 * 1024;
+/// How long a card program may take.
+const PROGRAM_TIME: Duration = Duration::from_secs(10);
 const MAX_STATS: usize = 3;
 const MAX_SERIES: usize = 6;
 const MAX_POINTS: usize = 2000;
@@ -168,6 +174,68 @@ pub fn allowed(url: &str) -> bool {
     rest.is_some_and(|rest| !rest.is_empty() && !rest.starts_with('/')) && url.len() <= 500 && !url.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
+/// Where a card comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Source {
+    /// A web address that returns the card.
+    Web(String),
+    /// A card program, by its file name in the cards folder, that prints it.
+    Program(String),
+}
+
+/// What a `-- card:` line names: a web address, or a card program by its
+/// file name. A program is only ever one in the cards folder, so a path is
+/// not a source.
+pub fn source(value: &str) -> Option<Source> {
+    if value.contains("://") {
+        return allowed(value).then(|| Source::Web(value.to_string()));
+    }
+    program_name(value).then(|| Source::Program(value.to_string()))
+}
+
+/// A card program's file name: letters, digits, `.`, `-` and `_`, not
+/// starting with a dot, at most 64 long.
+pub fn program_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && !name.starts_with('.') && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// Where card programs are kept.
+pub fn folder() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(PathBuf::from(home).join(".config/rusty-spotlight/cards"))
+}
+
+/// A card program's text, if it is there.
+pub fn read_program(name: &str) -> Option<String> {
+    if !program_name(name) {
+        return None;
+    }
+    std::fs::read_to_string(folder()?.join(name)).ok().map(|text| text.trim_end().to_string())
+}
+
+/// Keep a card program under `name`, as a file that can be run.
+pub fn save_program(name: &str, text: &str) -> Result<PathBuf, String> {
+    save_program_in(&folder().ok_or("no home folder")?, name, text)
+}
+
+fn save_program_in(folder: &Path, name: &str, text: &str) -> Result<PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    if !program_name(name) {
+        return Err("a card program's name is letters, digits, . - and _".to_string());
+    }
+    std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
+    let path = folder.join(name);
+    std::fs::write(&path, format!("{}\n", text.trim_end())).map_err(|e| e.to_string())?;
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+pub fn delete_program(name: &str) {
+    if let Some(folder) = folder().filter(|_| program_name(name)) {
+        let _ = std::fs::remove_file(folder.join(name));
+    }
+}
+
 #[derive(Default)]
 struct Entry {
     card: Option<Rc<Card>>,
@@ -179,24 +247,26 @@ thread_local! {
     static CARDS: RefCell<HashMap<String, Entry>> = RefCell::new(HashMap::new());
 }
 
-/// The card last fetched from `url`, if any.
-pub fn get(url: &str) -> Option<Rc<Card>> {
-    CARDS.with_borrow(|cards| cards.get(url).and_then(|e| e.card.clone()))
+/// The card last had from what a `-- card:` line names, if any.
+pub fn get(named: &str) -> Option<Rc<Card>> {
+    CARDS.with_borrow(|cards| cards.get(named).and_then(|e| e.card.clone()))
 }
 
-/// Ask for `url`'s card: fetched in the background unless it was fetched
-/// within the last minute. True while a fetch is out, so the caller polls.
-pub fn want(url: &str) -> bool {
-    if !allowed(url) {
-        return false;
-    }
+/// Ask for the card a `-- card:` line names: fetched, or its program run,
+/// in the background unless that was done within the last minute. True
+/// while one is out, so the caller polls.
+pub fn want(named: &str) -> bool {
+    let Some(source) = source(named) else { return false };
     CARDS.with_borrow_mut(|cards| {
-        let entry = cards.entry(url.to_string()).or_default();
+        let entry = cards.entry(named.to_string()).or_default();
         if entry.waiting.is_none() && entry.asked.is_none_or(|at| at.elapsed() > FRESH) {
             let (send, receive) = channel();
-            let address = url.to_string();
             std::thread::spawn(move || {
-                let _ = send.send(fetch(&address));
+                let card = match &source {
+                    Source::Web(url) => fetch(url),
+                    Source::Program(name) => folder().and_then(|folder| run(&folder.join(name), PROGRAM_TIME)),
+                };
+                let _ = send.send(card);
             });
             entry.asked = Some(Instant::now());
             entry.waiting = Some(receive);
@@ -212,6 +282,45 @@ fn fetch(url: &str) -> Option<Card> {
         .output()
         .ok()?;
     output.status.success().then(|| parse(&output.stdout)).flatten()
+}
+
+/// What a card program prints, as a card. It is run by itself, with no
+/// arguments and nothing to read, in its own folder, and stopped when it
+/// takes longer than `limit` or prints more than a card could be.
+fn run(program: &Path, limit: Duration) -> Option<Card> {
+    // Launched at login, the launcher has a bare PATH: tools from Homebrew
+    // are found as they would be in a terminal.
+    let path = format!("/opt/homebrew/bin:/usr/local/bin:{}", std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".to_string()));
+    let mut child = Command::new(program)
+        .current_dir(program.parent()?)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut out = child.stdout.take()?;
+    let (send, receive) = channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = (&mut out).take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes);
+        let _ = send.send(bytes);
+    });
+    let started = Instant::now();
+    let finished = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.success(),
+            Ok(None) if started.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    // Something it started may still hold the pipe: that is not waited for.
+    let bytes = receive.recv_timeout(Duration::from_secs(1)).ok()?;
+    finished.then(|| parse(&bytes)).flatten()
 }
 
 /// Take in what has arrived. Returns whether any card changed, and whether
@@ -271,13 +380,41 @@ mod tests {
 
     #[test]
     fn only_web_addresses_are_fetched() {
-        assert!(allowed("http://100.82.71.26:8090/summary.json"));
+        assert!(allowed("http://10.0.0.1:8090/summary.json"));
         assert!(allowed("https://example.com/a?b=1"));
         assert!(!allowed("file:///etc/passwd"));
         assert!(!allowed("-o /tmp/x http://a"));
         assert!(!allowed("http://a b"));
         assert!(!allowed("https://"));
         assert!(!want("ftp://example.com/x"));
+    }
+
+    #[test]
+    fn a_card_line_names_an_address_or_a_program_in_the_cards_folder() {
+        assert_eq!(source("https://example.com/a.json"), Some(Source::Web("https://example.com/a.json".into())));
+        assert_eq!(source("disk.sh"), Some(Source::Program("disk.sh".into())));
+        // Never a path, a hidden file, or a command line.
+        for not in ["/bin/rm", "~/x.sh", "../x.sh", "cards/x.sh", ".hidden", "x.sh --flag", "file:///etc/passwd", ""] {
+            assert_eq!(source(not), None, "{not}");
+        }
+    }
+
+    #[test]
+    fn a_card_program_is_run_and_what_it_prints_is_the_card() {
+        let folder = std::env::temp_dir().join(format!("rusty-spotlight-cards-{}", std::process::id()));
+        let good = save_program_in(&folder, "good.sh", "#!/bin/sh\necho '{\"title\":\"42\",\"note\":\"things\"}'").unwrap();
+        assert_eq!(run(&good, Duration::from_secs(5)).unwrap().title, "42");
+        // One that fails, prints something else, or takes too long shows nothing.
+        let failed = save_program_in(&folder, "failed.sh", "#!/bin/sh\necho '{\"title\":\"42\"}'\nexit 1").unwrap();
+        assert_eq!(run(&failed, Duration::from_secs(5)), None);
+        let words = save_program_in(&folder, "words.sh", "#!/bin/sh\necho hello").unwrap();
+        assert_eq!(run(&words, Duration::from_secs(5)), None);
+        let slow = save_program_in(&folder, "slow.sh", "#!/bin/sh\nsleep 5\necho '{\"title\":\"42\"}'").unwrap();
+        let started = Instant::now();
+        assert_eq!(run(&slow, Duration::from_millis(300)), None);
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(save_program_in(&folder, "../out.sh", "x").is_err());
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     #[test]

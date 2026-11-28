@@ -99,6 +99,9 @@ thread_local! {
     /// the editor (`None`: a new one).
     static SCRIPT_INDEX: RefCell<Vec<scripts::Saved>> = const { RefCell::new(Vec::new()) };
     static SCRIPT_OPEN: RefCell<Option<scripts::Saved>> = const { RefCell::new(None) };
+    /// The open script's card program, name and text: as saved, or as the
+    /// assistant last wrote it. Saved along with the script that names it.
+    static SCRIPT_PROGRAM: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     /// The conversation on the Scripts page: who spoke (true: the user) and what was said.
     static SCRIPT_CHAT: RefCell<Vec<(bool, String)>> = const { RefCell::new(Vec::new()) };
 
@@ -1699,6 +1702,8 @@ fn script_open(saved: Option<scripts::Saved>) {
             window.makeFirstResponder(Some(&p.input));
         }
     });
+    let program = saved.as_ref().and_then(|s| scripts::card_program(s.card.as_deref())).and_then(|name| crate::cards::read_program(&name).map(|text| (name, text)));
+    SCRIPT_PROGRAM.set(program);
     SCRIPT_OPEN.set(saved);
     script_chat_reset();
 }
@@ -1825,7 +1830,10 @@ fn script_send() {
     let code = script_texts().map(|(_, code)| code).unwrap_or_default();
     // The greeting and what the page itself said are not part of it.
     let earlier: Vec<(bool, String)> = SCRIPT_CHAT.with_borrow(|chat| chat.iter().skip(1).cloned().collect());
-    let prompt = scripts::prompt(&code, &earlier, &message);
+    // Its card program goes along while the script still names it.
+    let named = scripts::card_program(scripts::card(&code).as_deref());
+    let program = SCRIPT_PROGRAM.with_borrow(|p| p.clone()).filter(|(name, _)| named.as_deref() == Some(name));
+    let prompt = scripts::prompt(&code, program.as_ref().map(|(name, text)| (name.as_str(), text.as_str())), &earlier, &message);
     let (name, command) = script_tool();
     SCRIPT_PANE.with_borrow(|pane| {
         if let Some(pane) = pane {
@@ -1899,11 +1907,19 @@ fn script_tick() {
                     None
                 }
                 Some(Err(error)) => Some(format!("No answer: {error}")),
-                Some(Ok(output)) => match scripts::split(&output) {
-                    (None, said) if said.is_empty() => Some("The assistant said nothing. Try again.".to_string()),
+                Some(Ok(output)) => {
+                    let scripts::Reply { script, program, mut said } = scripts::split(&output);
+                    // A card program is shown in full here, where it can be
+                    // read before the script is saved: it is not on the right.
+                    if let Some((name, text)) = program {
+                        said = format!("{said}\nThe card program {name}, which the launcher runs whenever the row is shown:\n\n{text}").trim().to_string();
+                        SCRIPT_PROGRAM.set(Some((name, text)));
+                    }
+                    match script {
+                    None if said.is_empty() => Some("The assistant said nothing. Try again.".to_string()),
                     // Words only: an answer, or a review.
-                    (None, said) => Some(said),
-                    (Some(code), said) => {
+                    None => Some(said),
+                    Some(code) => {
                         SCRIPT_PANE.with_borrow(|pane| {
                             if let Some(pane) = pane {
                                 pane.code.setString(&ns(&code));
@@ -1914,7 +1930,8 @@ fn script_tick() {
                         script_chat_settle("Written. Checking that it compiles…");
                         None
                     }
-                },
+                    }
+                }
             }
         }
         Some(ScriptWork::Checking { said, check }) => {
@@ -1947,6 +1964,13 @@ fn script_tick() {
                         scripts::delete(&old);
                     }
                     let (description, icon, card) = (scripts::description(&code), scripts::icon(&code), scripts::card(&code));
+                    // The card program it names is kept with it.
+                    let named = scripts::card_program(card.as_deref());
+                    if let Some((name, text)) = SCRIPT_PROGRAM.with_borrow(|p| p.clone()).filter(|(name, _)| named.as_deref() == Some(name)) {
+                        if let Err(error) = crate::cards::save_program(&name, &text) {
+                            event_log(&format!("script {alias}: card program {name} not saved: {error}"));
+                        }
+                    }
                     SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description, icon, card }));
                     saved_now = true;
                     Some(String::new())

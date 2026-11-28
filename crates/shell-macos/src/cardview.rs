@@ -14,8 +14,23 @@ use objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
 
 use crate::cards::{self, Card, Chart};
 
-/// The height of a card's row.
-pub const HEIGHT: f64 = 324.0;
+/// The height of the row of a card with a chart.
+const HEIGHT: f64 = 324.0;
+
+/// How far a card with no line of text moves what is under it up.
+fn lift(card: &Card) -> f64 {
+    if card.text.is_empty() { 20.0 } else { 0.0 }
+}
+
+/// The height of a card's row: one without a chart is as tall as what it says.
+pub fn height(card: &Card) -> f64 {
+    if card.chart.is_some() {
+        return HEIGHT;
+    }
+    let notes = card.stats.iter().any(|stat| !stat.note.is_empty());
+    let figures = if card.stats.is_empty() { 0.0 } else if notes { 63.0 } else { 47.0 };
+    8.0 + 76.0 - lift(card) + figures + 12.0
+}
 /// The table insets its cells by this much; see `Controller::cell`.
 const CELL_INSET: f64 = 5.5;
 /// Room at the chart's left for the value axis.
@@ -43,11 +58,12 @@ fn line_color(style: &str) -> Retained<NSColor> {
     }
 }
 
-/// The card as a table cell `width` wide and `HEIGHT` tall.
+/// The card as a table cell `width` wide and `height(card)` tall.
 pub fn build(card: &Card, width: f64, mtm: MainThreadMarker) -> Retained<NSView> {
-    let cell = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(width, HEIGHT)));
+    let tall = height(card);
+    let cell = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(width, tall)));
     // The same edges and corners as the selected row's highlight above it.
-    let frame = NSRect::new(NSPoint::new(9.0 - CELL_INSET, 4.0), NSSize::new(width - 18.0, HEIGHT - 8.0));
+    let frame = NSRect::new(NSPoint::new(9.0 - CELL_INSET, 4.0), NSSize::new(width - 18.0, tall - 8.0));
     let backing = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
     backing.setBoxType(NSBoxType::Custom);
     backing.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
@@ -59,6 +75,7 @@ pub fn build(card: &Card, width: f64, mtm: MainThreadMarker) -> Retained<NSView>
 
     let (x0, w) = (frame.origin.x + PAD, frame.size.width - 2.0 * PAD);
     let top = frame.origin.y + frame.size.height;
+    let lift = lift(card);
     let (primary, secondary, tertiary) = (NSColor::labelColor(), NSColor::secondaryLabelColor(), NSColor::tertiaryLabelColor());
 
     // ---- the headline, a few words beside it, and how old it is
@@ -77,12 +94,12 @@ pub fn build(card: &Card, width: f64, mtm: MainThreadMarker) -> Retained<NSView>
     place(&label(&card.text, 12.0, &primary, mtm), &cell, x0, top - 68.0, w, 16.0);
 
     // ---- up to three figures, side by side
-    let mut under = top - 76.0;
+    let mut under = top - 76.0 + lift;
     if !card.stats.is_empty() {
         let column = w / 3.0;
         for (i, stat) in card.stats.iter().enumerate() {
             let x = x0 + i as f64 * column;
-            place(&label(&stat.label, 11.0, &secondary, mtm), &cell, x, top - 94.0, column - 10.0, 14.0);
+            place(&label(&stat.label, 11.0, &secondary, mtm), &cell, x, top - 94.0 + lift, column - 10.0, 14.0);
             let tone = match stat.tone.as_str() {
                 "up" => NSColor::systemGreenColor(),
                 "down" => NSColor::systemRedColor(),
@@ -90,10 +107,10 @@ pub fn build(card: &Card, width: f64, mtm: MainThreadMarker) -> Retained<NSView>
             };
             let value = label(&stat.value, 15.0, &tone, mtm);
             value.setFont(Some(&NSFont::monospacedDigitSystemFontOfSize_weight(15.0, unsafe { NSFontWeightSemibold })));
-            place(&value, &cell, x, top - 115.0, column - 10.0, 20.0);
-            place(&label(&stat.note, 11.0, &secondary, mtm), &cell, x, top - 131.0, column - 10.0, 14.0);
+            place(&value, &cell, x, top - 115.0 + lift, column - 10.0, 20.0);
+            place(&label(&stat.note, 11.0, &secondary, mtm), &cell, x, top - 131.0 + lift, column - 10.0, 14.0);
         }
-        under = top - 139.0;
+        under = top - 139.0 + lift;
     }
 
     // ---- the chart: a key, the value axis, the plot, and the labels under it
