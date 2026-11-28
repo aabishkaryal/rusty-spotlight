@@ -19,6 +19,7 @@ mod config;
 mod files;
 mod hotkey;
 mod keytap;
+mod markdown;
 mod plugins;
 mod rates;
 mod scripts;

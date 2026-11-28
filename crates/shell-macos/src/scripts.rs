@@ -9,13 +9,21 @@
 //! Saved scripts are files in `~/.config/rusty-spotlight/scripts`, one per
 //! alias, and typing the alias in the launcher runs the file with `osascript`.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 pub const KEYWORD: &str = "script";
 const EXTENSION: &str = "applescript";
+const BUILTIN_KEYWORDS: &[&str] = &["script", "file", "folder", "clip", "brew"];
+
+static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+static LAST_FAILURE: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 /// `script …`: what follows the keyword, to list the saved scripts by.
 pub fn keyword(query: &str) -> Option<&str> {
@@ -70,11 +78,12 @@ fn list_in(folder: &Path) -> Vec<Saved> {
 /// What a script does, in a line: its opening comment (`-- Opens the
 /// mail digest`), which is where the assistant is asked to say it. A
 /// script without one is described by its first line that does something.
+/// Leading `#!` shebang lines are skipped.
 pub fn description(code: &str) -> String {
-    let mut lines = code.lines().map(str::trim).filter(|l| !l.is_empty() && !is_tag(l));
+    let mut lines = code.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with("#!") && !is_tag(l));
     let first = lines.clone().next().unwrap_or("");
     if let Some(comment) = first.strip_prefix("--").or_else(|| first.strip_prefix('#')) {
-        let comment = comment.trim_start_matches(['-', '#', '!']).trim();
+        let comment = comment.trim_start_matches(['-', '#']).trim();
         if !comment.is_empty() {
             return comment.to_string();
         }
@@ -102,7 +111,13 @@ fn is_tag(line: &str) -> bool {
 }
 
 fn tag(code: &str, key: &str) -> Option<String> {
-    code.lines().map(str::trim).filter(|l| !l.is_empty()).take_while(|l| l.starts_with("--")).find_map(|l| tag_line(l, key)).map(str::to_string)
+    code.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .skip_while(|l| l.starts_with("#!"))
+        .take_while(|l| l.starts_with("--"))
+        .find_map(|l| tag_line(l, key))
+        .map(str::to_string)
 }
 
 /// The icon a script asks for, in a comment among its opening ones:
@@ -137,7 +152,13 @@ pub fn icon_named(value: &str) -> Icon {
         return Icon::File(PathBuf::from(value));
     }
     let app = format!("{}.app", value.trim_end_matches(".app"));
-    let folders = [PathBuf::from("/Applications"), PathBuf::from("/System/Applications"), PathBuf::from("/System/Applications/Utilities"), PathBuf::from("/Applications/Utilities"), home.join("Applications")];
+    let folders = [
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Applications/Utilities"),
+        PathBuf::from("/Applications/Utilities"),
+        home.join("Applications"),
+    ];
     match folders.iter().map(|f| f.join(&app)).find(|p| p.exists()) {
         Some(path) => Icon::File(path),
         None => Icon::Symbol(value.to_string()),
@@ -152,8 +173,9 @@ pub fn described_by(saved: &Saved, typed: &str) -> bool {
     words.peek().is_some() && words.all(|word| word.chars().count() >= 3 && description.contains(&word.to_lowercase()))
 }
 
-/// An alias as it is stored: one lower-case word of letters, digits, `-` and
-/// `_`, at most 32 long. It becomes a file name, so nothing else is allowed.
+/// An alias accepted when reading existing files from disk: one lower-case word
+/// of letters, digits, `-` and `_`, at most 32 long. Legacy 1-character files
+/// remain readable so they can be renamed or deleted.
 pub fn alias(typed: &str) -> Option<String> {
     let alias = typed.trim().to_lowercase();
     let ok = !alias.is_empty()
@@ -163,15 +185,57 @@ pub fn alias(typed: &str) -> Option<String> {
     ok.then_some(alias)
 }
 
+/// Stricter alias validation for newly saved or renamed scripts: 2 to 32 chars
+/// with at least one letter or digit, so it is always reachable in search and
+/// never collapses to empty under `plain()`.
+pub fn new_alias(typed: &str) -> Option<String> {
+    let alias = alias(typed)?;
+    let ok = alias.len() >= 2 && alias.chars().any(|c| c.is_ascii_alphanumeric());
+    ok.then_some(alias)
+}
+
+/// Whether `alias` (ignoring `-` and `_`) shadows a built-in launcher keyword
+/// like `quit`, `file`, `clip`, or `brew`.
+pub fn shadows_keyword(alias: &str) -> Option<&'static str> {
+    let normalized = plain(alias);
+    BUILTIN_KEYWORDS.iter().copied().find(|kw| *kw == normalized)
+}
+
+/// Whether two aliases invoke the same command once `-` and `_` are ignored.
+pub fn same_invocation(a: &str, b: &str) -> bool {
+    let pa = plain(a);
+    !pa.is_empty() && pa == plain(b)
+}
+
 pub fn save(alias: &str, code: &str) -> Result<PathBuf, String> {
     save_in(&folder().ok_or("no home folder")?, alias, code)
 }
 
 fn save_in(folder: &Path, typed: &str, code: &str) -> Result<PathBuf, String> {
-    let alias = alias(typed).ok_or("an alias is one word: letters, digits, - and _")?;
+    let alias = new_alias(typed).ok_or("an alias is 2–32 chars of letters, digits, - and _ (with at least one letter or digit)")?;
     std::fs::create_dir_all(folder).map_err(|e| e.to_string())?;
     let path = folder.join(format!("{alias}.{EXTENSION}"));
-    std::fs::write(&path, format!("{}\n", code.trim_end())).map_err(|e| e.to_string())?;
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("{alias}.{EXTENSION} is a symlink and will not be overwritten"));
+        }
+    }
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = folder.join(format!(".tmp-{alias}-{}-{seq}", std::process::id()));
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|e| e.to_string())?;
+        file.write_all(format!("{}\n", code.trim_end()).as_bytes()).map_err(|e| e.to_string())?;
+        file.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err.to_string());
+    }
     Ok(path)
 }
 
@@ -179,11 +243,17 @@ pub fn read(saved: &Saved) -> Option<String> {
     std::fs::read_to_string(&saved.path).ok().map(|text| text.trim_end().to_string())
 }
 
-/// Delete a saved script, and its card program when no other script shows it.
+/// Move a saved script to the Trash, and its card program when no other script
+/// references it.
 pub fn delete(saved: &Saved) {
-    let _ = std::fs::remove_file(&saved.path);
-    if let Some(name) = card_program(saved.card.as_deref()) {
-        if !list().iter().any(|other| other.card == saved.card) {
+    crate::cards::move_to_trash(&saved.path);
+    trash_card_if_unreferenced(saved.card.as_deref());
+}
+
+/// Move a card program to the Trash if no saved script currently references it.
+pub fn trash_card_if_unreferenced(card: Option<&str>) {
+    if let Some(name) = card_program(card) {
+        if !list().iter().any(|other| other.card.as_deref() == card) {
             crate::cards::delete_program(&name);
         }
     }
@@ -202,6 +272,15 @@ pub fn card_program(card: Option<&str>) -> Option<String> {
         Some(crate::cards::Source::Program(name)) => Some(name),
         _ => None,
     }
+}
+
+/// Saved scripts other than `except_alias` that reference the same card source.
+pub fn other_scripts_using_card(card: &str, except_alias: Option<&str>) -> Vec<String> {
+    list()
+        .into_iter()
+        .filter(|s| s.card.as_deref() == Some(card) && except_alias != Some(s.alias.as_str()))
+        .map(|s| s.alias)
+        .collect()
 }
 
 // ---------------------------------------------------------------- what the assistant is asked
@@ -242,8 +321,8 @@ how to store it. The JSON is one object, every part optional: \
 \"stats\": up to three of {\"label\", \"value\", \"note\", \"tone\": \"up\" or \"down\"}, \
 \"chart\": {\"prefix\": put before axis figures, \"points\": how many points span it, \"labels\": along the \
 bottom, \"band\": {\"low\": [numbers], \"high\": [numbers]}, \"series\": up to six of {\"name\", \"style\": \
-\"main\", \"faint\", \"dashed\" or \"dotted\", \"values\": [numbers or null]}}}. Everything but the chart's \
-numbers is a string already worded for reading (\"1,204\", \"82%\"). \
+\"main\", \"faint\", \"dashed\" or \"dotted\", \"values\": [numbers or null]}}}. Chart values are non-negative \
+numbers. Everything but the chart's numbers is a string already worded for reading (\"1,204\", \"82%\"). \
 Script Editor, exporting an app, and the Dock are not involved; never suggest them. If asked what to \
 call it, suggest an alias of that form. Answer their newest message in one of two ways.\n\
 1. If it asks for a script, or for a fix or change to the current one, reply with the whole script inside one \
@@ -254,10 +333,12 @@ starts with ```card and the file name from the card line (```card disk.sh), hold
 The script must compile with osacompile on macOS. Prefer scripting the apps directly over pressing keys through \
 System Events. Do not use `do shell script` unless the task cannot be done without it, and never ask for \
 administrator privileges.\n\
-2. If it asks a question, or asks for a review, reply in plain text with no fenced block and no Markdown, in at \
-most twelve short lines. A review says: what the script does, step by step; which apps it controls; anything \
-that deletes, overwrites, closes without saving, sends, or runs shell commands; what its card program reads \
-and whether it changes anything; any mistake that would stop it working; and ends with one line, SAFE TO RUN, or CHANGE FIRST and what to change.\n\
+2. If it asks a question, or asks for a review, reply concisely in at most twelve short lines (light Markdown such as \
+**bold**, `inline code`, bullet lists, and ```sh blocks for terminal commands is fine, but do not wrap a script in \
+```applescript unless changing the script). A review says: what the script does, step by step; which apps it controls; \
+anything that deletes, overwrites, closes without saving, sends, or runs shell commands; what its card program reads \
+and whether it changes anything; any mistake that would stop it working; and ends with one line, **SAFE TO RUN**, or \
+**CHANGE FIRST** and what to change.\n\
 Do not run tools or modify anything yourself.\n",
     );
     if code.trim().is_empty() {
@@ -282,50 +363,124 @@ Do not run tools or modify anything yourself.\n",
 /// What an assistant printed, taken apart.
 #[derive(Debug, Default, PartialEq)]
 pub struct Reply {
-    /// The script: its first fenced block that is not a card program.
+    /// The script: the first closed ```applescript block (or bare ``` block if none is tagged).
     pub script: Option<String>,
-    /// A card program, from a block opened with ```card and a file name.
+    /// A card program, from a closed block opened with ```card <filename>.
     pub program: Option<(String, String)>,
-    /// The words around them.
+    /// The words around them, including any non-script fenced blocks verbatim.
     pub said: String,
 }
 
+/// Parse fenced blocks line-by-line:
+/// - Only a line whose trimmed text is ` ``` ` closes a fence (inline backticks inside code are preserved).
+/// - Unclosed fences are treated as truncated and kept in `said` rather than replacing executable code.
+/// - Explicit ` ```applescript ` blocks take precedence; bare ` ``` ` is only used as fallback if no
+///   tagged `applescript` block appeared; other languages (`sh`, `json`, etc.) stay verbatim in `said`.
 pub fn split(output: &str) -> Reply {
     let mut reply = Reply::default();
-    let mut said: Vec<&str> = Vec::new();
-    let mut rest = output.trim();
-    while let Some(open) = rest.find("```") {
-        said.push(rest[..open].trim());
-        let after = &rest[open + 3..];
-        // The rest of the opening line says what the block is.
-        let (opening, body) = after.split_once('\n').unwrap_or((after, ""));
-        let (code, later) = body.split_once("```").unwrap_or((body, ""));
-        let code = code.trim();
-        let mut words = opening.split_whitespace();
-        if words.next() == Some("card") {
-            let name = words.next().unwrap_or("");
-            if reply.program.is_none() && !code.is_empty() && crate::cards::program_name(name) {
-                reply.program = Some((name.to_string(), code.to_string()));
-            }
-        } else if reply.script.is_none() && !code.is_empty() {
-            reply.script = Some(code.to_string());
+    let mut bare_script: Option<String> = None;
+    let mut said_parts: Vec<String> = Vec::new();
+    let mut prose: Vec<&str> = Vec::new();
+
+    let flush_prose = |prose: &mut Vec<&str>, said_parts: &mut Vec<String>| {
+        let joined = prose.join("\n");
+        let trimmed = joined.trim();
+        if !trimmed.is_empty() {
+            said_parts.push(trimmed.to_string());
         }
-        rest = later;
+        prose.clear();
+    };
+
+    let lines: Vec<&str> = output.trim().lines().collect();
+    let mut i = 0;
+    while i < lines.len() {
+        let trimmed_start = lines[i].trim_start();
+        if let Some(after_ticks) = trimmed_start.strip_prefix("```") {
+            let opening = after_ticks.trim();
+            let start = i;
+            i += 1;
+            let mut body_lines: Vec<&str> = Vec::new();
+            let mut closed = false;
+            while i < lines.len() {
+                if lines[i].trim() == "```" {
+                    closed = true;
+                    i += 1;
+                    break;
+                }
+                body_lines.push(lines[i]);
+                i += 1;
+            }
+            if !closed {
+                // Truncated/unclosed fence: never overwrite executable code.
+                for line in &lines[start..i] {
+                    prose.push(line);
+                }
+                continue;
+            }
+            let code = body_lines.join("\n").trim().to_string();
+            let mut words = opening.split_whitespace();
+            let lang = words.next().unwrap_or("");
+            if lang.eq_ignore_ascii_case("card") {
+                flush_prose(&mut prose, &mut said_parts);
+                let name = words.next().unwrap_or("");
+                if reply.program.is_none() && !code.is_empty() && crate::cards::program_name(name) {
+                    reply.program = Some((name.to_string(), code));
+                }
+            } else if lang.eq_ignore_ascii_case("applescript") {
+                flush_prose(&mut prose, &mut said_parts);
+                if reply.script.is_none() && !code.is_empty() {
+                    reply.script = Some(code);
+                }
+            } else if lang.is_empty() {
+                flush_prose(&mut prose, &mut said_parts);
+                if bare_script.is_none() && !code.is_empty() {
+                    bare_script = Some(code);
+                }
+            } else {
+                // Non-AppleScript block (e.g. ```sh keychain setup): preserve verbatim in chat.
+                for line in &lines[start..i] {
+                    prose.push(line);
+                }
+            }
+        } else {
+            prose.push(lines[i]);
+            i += 1;
+        }
     }
-    said.push(rest.trim());
-    reply.said = said.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join("\n");
+    flush_prose(&mut prose, &mut said_parts);
+    if reply.script.is_none() {
+        reply.script = bare_script;
+    }
+    reply.said = said_parts.join("\n");
     reply
 }
 
 /// Things in a script worth saying before it is saved.
+/// Comment lines are ignored and whitespace is collapsed before matching.
 pub fn risks(code: &str) -> Vec<&'static str> {
-    let text = code.to_lowercase();
+    let text: String = code
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("--") && !l.starts_with('#'))
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_lowercase();
     let mut found = Vec::new();
     if text.contains("administrator privileges") {
         found.push("asks for your password");
     }
     if text.contains("do shell script") {
         found.push("runs shell commands");
+    }
+    if text.contains("do script") {
+        found.push("runs terminal commands");
+    }
+    if text.contains("run script") || text.contains("load script") {
+        found.push("runs another script");
+    }
+    if text.contains("do javascript") {
+        found.push("runs JavaScript in a browser");
     }
     if text.contains("delete ") || text.contains("empty trash") || text.contains("empty the trash") {
         found.push("deletes things");
@@ -353,12 +508,13 @@ pub fn check_in_background(code: &str) -> Receiver<Result<(), String>> {
 }
 
 fn check(code: &str) -> Result<(), String> {
-    let folder = std::env::temp_dir().join("rusty-spotlight-scripts");
+    let seq = CHECK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let folder = std::env::temp_dir().join(format!("rusty-spotlight-check-{}-{seq}", std::process::id()));
     std::fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
-    let source = folder.join(format!("check-{}.applescript", std::process::id()));
-    let compiled = source.with_extension("scpt");
-    std::fs::write(&source, code).map_err(|e| e.to_string())?;
+    let source = folder.join("check.applescript");
+    let compiled = folder.join("check.scpt");
     let result = (|| {
+        std::fs::write(&source, code).map_err(|e| e.to_string())?;
         let mut child = Command::new("/usr/bin/osacompile")
             .arg("-o")
             .arg(&compiled)
@@ -387,8 +543,7 @@ fn check(code: &str) -> Result<(), String> {
         }
         Err(compiler_message(&String::from_utf8_lossy(&output.stderr)))
     })();
-    let _ = std::fs::remove_file(&source);
-    let _ = std::fs::remove_file(&compiled);
+    let _ = std::fs::remove_dir_all(&folder);
     result
 }
 
@@ -408,12 +563,13 @@ fn compiler_message(stderr: &str) -> String {
 pub fn invocation<'a>(alias: &str, query: &'a str) -> Option<&'a str> {
     let text = query.trim();
     let (word, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
-    (plain(word) == plain(alias)).then(|| rest.trim())
+    let target = plain(alias);
+    (!target.is_empty() && plain(word) == target).then(|| rest.trim())
 }
 
 /// An alias, or what was typed for one, as it is compared: lower case, with
 /// the hyphens and underscores left out, so `maildig` finds `mail-digest`.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     text.to_lowercase().chars().filter(|c| !matches!(c, '-' | '_')).collect()
 }
 
@@ -424,13 +580,54 @@ pub fn alias_starts(alias: &str, typed: &str) -> bool {
 }
 
 /// An alias from whatever was typed in the alias field: lower case, with
-/// spaces as hyphens. `None` if that still is not an alias.
+/// spaces as hyphens. `None` if that still is not a valid new alias.
 pub fn tidy_alias(typed: &str) -> Option<String> {
-    alias(&typed.split_whitespace().collect::<Vec<_>>().join("-"))
+    new_alias(&typed.split_whitespace().collect::<Vec<_>>().join("-"))
+}
+
+/// Turn an `osascript` stderr string into a concise user-facing message, or
+/// `None` when the user cancelled the script (`-128`).
+fn runtime_error(stderr: &str) -> Option<String> {
+    let first = stderr.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    if first.contains("(-128)") {
+        return None;
+    }
+    if first.contains("(-1743)") || first.to_lowercase().contains("not authorized to send apple events") {
+        return Some("Allow Rusty Spotlight in System Settings › Privacy › Automation".to_string());
+    }
+    if first.is_empty() {
+        return Some("script exited with an error".to_string());
+    }
+    let trimmed = first.split_once(": execution error: ").map(|(_, m)| m).unwrap_or(first);
+    let mut msg = trimmed.to_string();
+    if msg.chars().count() > 140 {
+        msg = msg.chars().take(139).chain(['…']).collect();
+    }
+    Some(msg)
+}
+
+fn record_failure(alias: &str, message: String) {
+    if let Ok(mut slot) = LAST_FAILURE.lock() {
+        *slot = Some((alias.to_string(), message));
+    }
+}
+
+/// The most recent runtime script failure, if any, without clearing it.
+pub fn last_failure() -> Option<(String, String)> {
+    LAST_FAILURE.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// Clear the stored runtime script failure once shown to the user.
+pub fn clear_last_failure() {
+    if let Ok(mut slot) = LAST_FAILURE.lock() {
+        *slot = None;
+    }
 }
 
 /// Run a saved script, with `argument` as item 1 of its `argv` unless it is
-/// empty. Returns at once; how it ended goes to the log.
+/// empty. Returns at once; completion logs directly off-thread (never calling
+/// AppKit's `NSWorkspace` off the main thread) and records any failure for the
+/// next time the launcher opens.
 pub fn run(saved: &Saved, argument: &str, log: fn(&str)) {
     let mut command = Command::new("/usr/bin/osascript");
     command.arg(&saved.path);
@@ -444,16 +641,26 @@ pub fn run(saved: &Saved, argument: &str, log: fn(&str)) {
         .spawn();
     let alias = saved.alias.clone();
     match child {
-        Err(error) => log(&format!("script {alias}: could not start: {error}")),
+        Err(error) => {
+            log(&format!("script {alias}: could not start: {error}"));
+            record_failure(&alias, format!("could not start: {error}"));
+        }
         Ok(child) => {
             log(&format!("script {alias}: started"));
             std::thread::spawn(move || match child.wait_with_output() {
-                Ok(output) if output.status.success() => log(&format!("script {alias}: finished")),
+                Ok(output) if output.status.success() => eprintln!("[rs] script {alias}: finished"),
                 Ok(output) => {
-                    let error = String::from_utf8_lossy(&output.stderr);
-                    log(&format!("script {alias}: failed: {}", error.lines().next().unwrap_or("").trim()));
+                    let stderr = String::from_utf8_lossy(&output.stderr);
+                    let first = stderr.lines().next().unwrap_or("").trim();
+                    eprintln!("[rs] script {alias}: failed: {first}");
+                    if let Some(reason) = runtime_error(&stderr) {
+                        record_failure(&alias, reason);
+                    }
                 }
-                Err(error) => log(&format!("script {alias}: {error}")),
+                Err(error) => {
+                    eprintln!("[rs] script {alias}: {error}");
+                    record_failure(&alias, error.to_string());
+                }
             });
         }
     }
@@ -474,7 +681,9 @@ mod tests {
     #[test]
     fn a_script_is_described_by_its_opening_comment() {
         assert_eq!(description("-- Opens the mail digest\nopen location \"http://x\""), "Opens the mail digest");
-        assert_eq!(description("\n#!/usr/bin/osascript\nreturn 1"), "/usr/bin/osascript");
+        // A leading shebang is skipped rather than becoming the description.
+        assert_eq!(description("\n#!/usr/bin/osascript\n-- Opens mail\nreturn 1"), "Opens mail");
+        assert_eq!(description("\n#!/usr/bin/osascript\nreturn 1"), "return 1");
         // With no comment, the first line that does something.
         assert_eq!(description("on run argv\n\topen location \"http://x/\"\nend run"), "open location \"http://x/\"");
         assert_eq!(description("--\nuse scripting additions\nreturn 1"), "return 1");
@@ -493,6 +702,8 @@ mod tests {
         assert_eq!(invocation("quitapp", " QuitApp  Google Chrome "), Some("Google Chrome"));
         assert_eq!(invocation("quitapp", "quitapps"), None);
         assert_eq!(invocation("quitapp", "quit"), None);
+        // Punctuation-only aliases never match.
+        assert_eq!(invocation("--", "--"), None);
         // Hyphens and underscores need not be typed.
         assert_eq!(invocation("mail-digest", "maildigest"), Some(""));
         assert_eq!(invocation("mail-digest", "Mail-Digest today"), Some("today"));
@@ -503,12 +714,25 @@ mod tests {
         assert!(!alias_starts("mail-digest", "-"));
         assert_eq!(tidy_alias(" Quit Apps "), Some("quit-apps".into()));
         assert_eq!(tidy_alias("a/b"), None);
+        assert_eq!(tidy_alias("a"), None);
+        assert_eq!(tidy_alias("--"), None);
     }
 
     #[test]
     fn an_alias_is_one_safe_word() {
         assert_eq!(alias(" QuitAll "), Some("quitall".into()));
         assert_eq!(alias("dark-mode_2"), Some("dark-mode_2".into()));
+        // Legacy 1-char files still read, while new_alias requires >= 2 with alphanumeric.
+        assert_eq!(alias("p"), Some("p".into()));
+        assert_eq!(new_alias("p"), None);
+        assert_eq!(new_alias("--"), None);
+        assert_eq!(new_alias("__"), None);
+        assert_eq!(new_alias("ab"), Some("ab".into()));
+        assert!(same_invocation("mail-digest", "mail_digest"));
+        assert!(!same_invocation("--", "__"));
+        assert_eq!(shadows_keyword("file"), Some("file"));
+        assert_eq!(shadows_keyword("clip"), Some("clip"));
+        assert_eq!(shadows_keyword("quitall"), None);
         for bad in ["", "quit all", "../x", "a/b", "script", "x.applescript", &"a".repeat(33)] {
             assert_eq!(alias(bad), None, "{bad}");
         }
@@ -522,13 +746,14 @@ mod tests {
         let path = save_in(&folder, "QuitAll", "return 1\n\n").unwrap();
         save_in(&folder, "alpha", "return 2").unwrap();
         assert!(save_in(&folder, "../escape", "x").is_err());
+        assert!(save_in(&folder, "x", "return 1").is_err());
         std::fs::write(folder.join("notes.txt"), "x").unwrap();
         let saved = list_in(&folder);
         assert_eq!(saved.iter().map(|s| s.alias.as_str()).collect::<Vec<_>>(), ["alpha", "quitall"]);
         assert_eq!(saved[1].path, path);
         assert_eq!(saved[1].description, "return 1");
         assert_eq!(read(&saved[1]).as_deref(), Some("return 1"));
-        delete(&saved[0]);
+        let _ = std::fs::remove_file(&saved[0].path);
         assert_eq!(list_in(&folder).len(), 1);
         let _ = std::fs::remove_dir_all(&folder);
     }
@@ -540,8 +765,22 @@ mod tests {
         assert_eq!(split("  It lists the apps.\nSAFE TO RUN\n"), words("It lists the apps.\nSAFE TO RUN"));
         assert_eq!(split("Terminal now stays open.\n```applescript\nreturn 1\nreturn 2\n```\n"), script("return 1\nreturn 2", "Terminal now stays open."));
         assert_eq!(split("```\nreturn 1\n```"), script("return 1", ""));
-        assert_eq!(split("```applescript\nreturn 1"), script("return 1", ""));
+        // Unclosed/truncated fences stay in prose rather than overwriting executable code.
+        assert_eq!(split("```applescript\nreturn 1"), words("```applescript\nreturn 1"));
         assert_eq!(split("Sorry.\n```applescript\n```"), words("Sorry."));
+        // Inline triple backticks inside a script do not close the fence early.
+        let inline = split("```applescript\nset s to \"```\"\nreturn s\n```");
+        assert_eq!(inline.script.as_deref(), Some("set s to \"```\"\nreturn s"));
+        // Non-AppleScript fences (like ```sh keychain setup) stay in `said` and do not hijack `script`.
+        let keychain = split("Store the key:\n```sh\nsecurity add-generic-password -s foo -w bar\n```\n```applescript\nreturn 1\n```");
+        assert_eq!(keychain.script.as_deref(), Some("return 1"));
+        assert!(keychain.said.contains("security add-generic-password -s foo -w bar"));
+        let only_sh = split("Run this:\n```sh\nsecurity add-generic-password -s foo -w bar\n```");
+        assert_eq!(only_sh.script, None);
+        assert!(only_sh.said.contains("security add-generic-password"));
+        // Explicit applescript tag wins over an earlier bare fence.
+        let tagged = split("```\nignore me\n```\n```applescript\nreturn 2\n```");
+        assert_eq!(tagged.script.as_deref(), Some("return 2"));
         // A card program comes in a block of its own, named.
         let both = split("Added a card.\n```applescript\n-- card: disk.sh\nreturn 1\n```\n```card disk.sh\n#!/bin/sh\necho '{}'\n```\nDone.");
         assert_eq!(both.script.as_deref(), Some("-- card: disk.sh\nreturn 1"));
@@ -555,13 +794,31 @@ mod tests {
     #[test]
     fn risks_are_named() {
         assert!(risks("tell application \"Safari\" to activate").is_empty());
-        assert_eq!(risks("do shell script \"ls\""), ["runs shell commands"]);
+        // Comments do not trigger false positives.
+        assert!(risks("-- Does not delete anything or do shell script\nreturn 1").is_empty());
+        assert_eq!(risks("do  shell   script \"ls\""), ["runs shell commands"]);
         assert_eq!(
             risks("do shell script \"x\" with administrator privileges"),
             ["asks for your password", "runs shell commands"]
         );
+        assert_eq!(risks("tell application \"Terminal\" to do script \"ls\""), ["runs terminal commands"]);
+        assert_eq!(risks("run script file \"x\""), ["runs another script"]);
+        assert_eq!(risks("tell application \"Safari\" to do JavaScript \"1+1\""), ["runs JavaScript in a browser"]);
         assert_eq!(risks("tell application \"Finder\" to empty trash"), ["deletes things"]);
         assert_eq!(risks("tell application \"System Events\" to keystroke \"q\""), ["presses keys or clicks (needs Accessibility)"]);
+    }
+
+    #[test]
+    fn runtime_errors_map_permission_and_cancel() {
+        assert_eq!(runtime_error("x.applescript: execution error: User canceled. (-128)"), None);
+        assert_eq!(
+            runtime_error("x.applescript: execution error: Not authorized to send Apple events to Finder. (-1743)"),
+            Some("Allow Rusty Spotlight in System Settings › Privacy › Automation".into())
+        );
+        assert_eq!(
+            runtime_error("x.applescript:12:34: execution error: Finder got an error: Can’t get disk. (-1728)"),
+            Some("Finder got an error: Can’t get disk. (-1728)".into())
+        );
     }
 
     #[test]
@@ -602,6 +859,11 @@ mod tests {
         assert_eq!(description("-- icon: creditcard\n-- Pays\n"), "Pays");
         assert_eq!(icon("on run\n-- icon: x\nend run"), None);
         assert_eq!(icon("-- icon:\n"), None);
+        // Leading shebang does not hide metadata comments.
+        let with_shebang = "#!/usr/bin/osascript\n-- Opens the panel\n-- icon: banknote\n-- card: http://10.0.0.1:8090/summary.json\n-- return: card\non run\nend run";
+        assert_eq!(card(with_shebang).as_deref(), Some("http://10.0.0.1:8090/summary.json"));
+        assert_eq!(icon(with_shebang).as_deref(), Some("banknote"));
+        assert!(keeps(with_shebang));
         let code = "-- Opens the panel\n-- icon: banknote\n-- card: http://10.0.0.1:8090/summary.json\non run\nend run";
         assert_eq!(card(code).as_deref(), Some("http://10.0.0.1:8090/summary.json"));
         assert_eq!(icon(code).as_deref(), Some("banknote"));

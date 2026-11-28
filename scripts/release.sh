@@ -51,9 +51,9 @@ scripts/bundle.sh "$APP" dist/rusty-spotlight "$ID"
 rm dist/rusty-spotlight
 
 if [ "$MODE" = "--dry-run" ]; then
-  codesign --force --sign - "$APP"
+  codesign --force --options runtime --entitlements packaging/entitlements.plist --sign - "$APP"
   ditto -c -k --keepParent "$APP" "$ZIP"
-  echo "Dry run: $APP (signed for this Mac only), $ZIP"
+  echo "Dry run: $APP (signed for this Mac only, hardened runtime + AppleEvents entitlement), $ZIP"
   exit 0
 fi
 

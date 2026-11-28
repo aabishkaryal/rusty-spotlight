@@ -16,10 +16,10 @@ use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSApplication, NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor, NSColorWell,
+    NSAlert, NSAlertFirstButtonReturn, NSAlertStyle, NSApplication, NSBackingStoreType, NSBezelStyle, NSBorderType, NSBox, NSBoxType, NSButton, NSColor, NSColorWell,
     NSControlStateValueOff, NSControlStateValueOn, NSEvent, NSEventMask, NSEventModifierFlags, NSFont,
     NSFontWeightMedium, NSImage, NSImageSymbolConfiguration, NSImageView,
-    NSMenu, NSMenuItem, NSPopUpButton, NSScrollView, NSSlider, NSStatusBar, NSSwitch, NSStatusItem,
+    NSMenu, NSMenuItem, NSPopUpButton, NSScrollView, NSSegmentStyle, NSSegmentedControl, NSSlider, NSStatusBar, NSSwitch, NSStatusItem,
     NSTabViewController, NSTabViewControllerTabStyle, NSTabViewItem, NSTableColumn, NSTableView,
     NSTableViewDataSource, NSTextAlignment, NSTextField, NSTextView, NSVariableStatusItemLength, NSView, NSViewController,
     NSWindow, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowToolbarStyle, NSWorkspace,
@@ -79,6 +79,7 @@ thread_local! {
     static PROBLEM_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     static ICON_WANTED: Cell<bool> = const { Cell::new(true) };
     static WINDOW: RefCell<Option<Retained<SettingsWindow>>> = const { RefCell::new(None) };
+    static TABS: RefCell<Option<Retained<NSTabViewController>>> = const { RefCell::new(None) };
     static CONTROLS: RefCell<Controls> = RefCell::new(Controls::default());
     static PREVIEW: RefCell<Option<theme::Tint>> = const { RefCell::new(None) };
     static LISTS: RefCell<Vec<Retained<PairList>>> = const { RefCell::new(Vec::new()) };
@@ -99,11 +100,18 @@ thread_local! {
     /// the editor (`None`: a new one).
     static SCRIPT_INDEX: RefCell<Vec<scripts::Saved>> = const { RefCell::new(Vec::new()) };
     static SCRIPT_OPEN: RefCell<Option<scripts::Saved>> = const { RefCell::new(None) };
-    /// The open script's card program, name and text: as saved, or as the
-    /// assistant last wrote it. Saved along with the script that names it.
-    static SCRIPT_PROGRAM: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
-    /// The conversation on the Scripts page: who spoke (true: the user) and what was said.
-    static SCRIPT_CHAT: RefCell<Vec<(bool, String)>> = const { RefCell::new(Vec::new()) };
+    /// The open script's AppleScript text buffer (kept in sync with `pane.code` when tab 0 is active).
+    static SCRIPT_CODE_BUF: RefCell<String> = const { RefCell::new(String::new()) };
+    /// What was loaded from disk when opened, to detect unsaved edits.
+    static SCRIPT_LOADED_ALIAS: RefCell<String> = const { RefCell::new(String::new()) };
+    static SCRIPT_LOADED_CODE: RefCell<String> = const { RefCell::new(String::new()) };
+    static SCRIPT_BACK_WARNED: Cell<bool> = const { Cell::new(false) };
+    /// Active editor tab: 0 = AppleScript, 1 = Card program.
+    static SCRIPT_TAB: Cell<usize> = const { Cell::new(0) };
+    /// The open script's card program, as saved or written/edited in this session.
+    static SCRIPT_PROGRAM: RefCell<Option<ScriptProgramState>> = const { RefCell::new(None) };
+    /// The conversation on the Scripts page.
+    static SCRIPT_CHAT: RefCell<Vec<ChatEntry>> = const { RefCell::new(Vec::new()) };
 
     /// Set while controls are being filled in, so their actions do not save.
     static SYNCING: Cell<bool> = const { Cell::new(false) };
@@ -439,28 +447,65 @@ define_class!(
 
         #[unsafe(method(scriptBack:))]
         fn script_back(&self, _sender: Option<&AnyObject>) {
-            script_show_index();
+            script_back();
+        }
+
+        #[unsafe(method(scriptTabChanged:))]
+        fn script_tab_changed(&self, sender: &NSSegmentedControl) {
+            let tab = sender.selectedSegment().max(0) as usize;
+            script_switch_tab(tab);
         }
 
         #[unsafe(method(scriptSend:))]
         fn script_send(&self, _sender: Option<&AnyObject>) {
-            script_send();
+            if SCRIPT_WORK.with_borrow(|w| matches!(w, Some(ScriptWork::Answering(_)))) {
+                script_cancel();
+            } else {
+                script_send();
+            }
         }
 
         // The Scripts page's message box: it grows with what is typed, and
         // Return sends (Shift-Return starts a new line).
         #[unsafe(method(textDidChange:))]
-        fn text_did_change(&self, _notification: Option<&AnyObject>) {
-            script_input_layout();
+        fn text_did_change(&self, notification: Option<&AnyObject>) {
+            let is_input = notification.and_then(|n| {
+                let obj: Option<Retained<AnyObject>> = unsafe { msg_send![n, object] };
+                obj
+            }).is_some_and(|obj| {
+                SCRIPT_PANE.with_borrow(|p| p.as_ref().is_some_and(|p| std::ptr::eq(Retained::as_ptr(&obj) as *const (), Retained::as_ptr(&p.input) as *const ())))
+            });
+            if is_input {
+                script_input_layout();
+            } else {
+                // User edited the script or card program buffer directly.
+                SCRIPT_BACK_WARNED.set(false);
+                if SCRIPT_TAB.get() == 1 {
+                    let text = SCRIPT_PANE.with_borrow(|p| p.as_ref().map(|p| p.code.string().to_string())).unwrap_or_default();
+                    SCRIPT_PROGRAM.with_borrow_mut(|prog| {
+                        if let Some(p) = prog {
+                            if p.text != text {
+                                p.text = text;
+                                p.dirty = true;
+                            }
+                        }
+                    });
+                } else {
+                    script_sync_tab_visibility();
+                }
+            }
         }
 
         #[unsafe(method(textView:doCommandBySelector:))]
-        fn text_view_do_command(&self, _view: &NSTextView, command: Sel) -> bool {
+        fn text_view_do_command(&self, view: &NSTextView, command: Sel) -> bool {
+            let is_input = SCRIPT_PANE.with_borrow(|p| {
+                p.as_ref().is_some_and(|p| std::ptr::eq(view as *const NSTextView, Retained::as_ptr(&p.input)))
+            });
             let shift = NSApplication::sharedApplication(self.mtm())
                 .currentEvent()
                 .is_some_and(|e| e.modifierFlags().contains(NSEventModifierFlags::Shift));
             // Anything else, Shift-Return included, is the text view's to handle.
-            let sends = command == sel!(insertNewline:) && !shift;
+            let sends = is_input && command == sel!(insertNewline:) && !shift;
             if sends {
                 script_send();
             }
@@ -1372,15 +1417,34 @@ fn plugin_pane(index: usize, meta: &crate::plugins::Meta, mtm: MainThreadMarker)
 
 // ---------------------------------------------------------------- scripts page
 
+#[derive(Clone, Default)]
+struct ScriptProgramState {
+    name: String,
+    text: String,
+    /// What was on disk when opened (`None` for a newly written card program).
+    loaded: Option<String>,
+    /// True only when written by the assistant or edited by hand in this session.
+    dirty: bool,
+}
+
+#[derive(Clone)]
+struct ChatEntry {
+    user: bool,
+    text: String,
+    /// Included in `earlier` when messaging the assistant.
+    in_history: bool,
+}
+
 /// The Scripts page. It opens on the list of saved scripts; opening one, or
 /// New Script, shows the editor: a conversation with the assistant on the
-/// left, and the script it is about on the right. Saving returns to the list.
+/// left, and the script (and optional card program) on the right. Saving
+/// returns to the list.
 struct ScriptPane {
     /// The conversation, and the view its bubbles are laid out in.
     chat: Retained<NSScrollView>,
     bubbles: Retained<NSView>,
     /// The message box: a rounded box holding the text, a placeholder shown
-    /// while it is empty, and the send button.
+    /// while it is empty, and the send/cancel button.
     input_box: Retained<NSBox>,
     input_scroll: Retained<NSScrollView>,
     input: Retained<NSTextView>,
@@ -1397,7 +1461,13 @@ struct ScriptPane {
     /// Everything that makes up the editor, to show and hide together.
     editor: Vec<Retained<NSView>>,
     alias: Retained<NSTextField>,
+    /// Switch between the AppleScript and its card program (hidden when there is none).
+    tabs: Retained<NSSegmentedControl>,
+    code_scroll: Retained<NSScrollView>,
     code: Retained<NSTextView>,
+    code_rect_full: NSRect,
+    code_rect_tabbed: NSRect,
+    /// Back, Save, Delete — disabled whenever work is in flight.
     buttons: [Retained<NSButton>; 3],
 }
 
@@ -1406,10 +1476,15 @@ enum ScriptWork {
     /// The assistant is answering the last message.
     Answering(ask::Request),
     /// Compiling the script it wrote, to say whether it compiles; `said` is
-    /// what it said along with the script.
-    Checking { said: String, check: std::sync::mpsc::Receiver<Result<(), String>> },
+    /// what it said along with the script, and `code` is the exact snapshot compiled.
+    Checking { said: String, code: String, check: std::sync::mpsc::Receiver<Result<(), String>> },
     /// Compiling before a save: only a script that compiles is kept.
-    Saving { alias: String, code: String, check: std::sync::mpsc::Receiver<Result<(), String>> },
+    Saving {
+        alias: String,
+        code: String,
+        program: Option<ScriptProgramState>,
+        check: std::sync::mpsc::Receiver<Result<(), String>>,
+    },
 }
 
 const CHAT_W: f64 = 272.0;
@@ -1485,7 +1560,7 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
     }
     f.view.addSubview(&send);
 
-    // ---- right: which script, the word that runs it, and the script itself.
+    // ---- right: which script, the word that runs it, and the script (or card program) itself.
     let rx = x + CHAT_W + 18.0;
     let rw = PANE_W - 28.0 - rx;
     let alias_caption = label("Alias: typing it in the launcher runs the script", 11.0, true, mtm);
@@ -1503,9 +1578,30 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
     f.place(&delete, rx, bottom - button_h, 86.0, button_h);
     f.place(&save, rx + rw - 96.0, bottom - button_h, 96.0, button_h);
 
-    let (scroll, code) = text_area(true, true, mtm);
+    let tabs = NSSegmentedControl::new(mtm);
+    tabs.setSegmentCount(2);
+    tabs.setLabel_forSegment(&ns("Script"), 0);
+    tabs.setLabel_forSegment(&ns("Card program"), 1);
+    tabs.setSegmentStyle(NSSegmentStyle::Rounded);
+    tabs.setSelectedSegment(0);
+    unsafe {
+        tabs.setTarget(Some(&t));
+        tabs.setAction(Some(sel!(scriptTabChanged:)));
+    }
     let code_top = top + 17.0 + 26.0 + GAP + 2.0;
-    f.place(&scroll, rx, code_top, rw, bottom - button_h - GAP - code_top);
+    f.place(&tabs, rx, code_top, 196.0, 22.0);
+    tabs.setHidden(true);
+
+    let (scroll, code) = text_area(true, true, mtm);
+    unsafe {
+        let _: () = msg_send![&*code, setDelegate: &*t];
+    }
+    let full_h = bottom - button_h - GAP - code_top;
+    let code_rect_full = NSRect::new(NSPoint::new(rx, PLUGINS_H - code_top - full_h), NSSize::new(rw, full_h));
+    let tabbed_top = code_top + 26.0;
+    let tabbed_h = bottom - button_h - GAP - tabbed_top;
+    let code_rect_tabbed = NSRect::new(NSPoint::new(rx, PLUGINS_H - tabbed_top - tabbed_h), NSSize::new(rw, tabbed_h));
+    f.place(&scroll, rx, code_top, rw, full_h);
     f.y = bottom;
 
     // ---- the list of saved scripts, over the same area.
@@ -1541,6 +1637,7 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
         as_view(&alias),
         as_view(&delete),
         as_view(&save),
+        as_view(&tabs),
         as_view(&scroll),
     ];
 
@@ -1551,7 +1648,7 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
         input_scroll,
         input,
         placeholder,
-        send: send.clone(),
+        send,
         top,
         bottom,
         index,
@@ -1559,10 +1656,78 @@ fn script_pane(f: &mut Form, mtm: MainThreadMarker) {
         index_rows,
         editor,
         alias,
+        tabs,
+        code_scroll: scroll,
         code,
-        buttons: [send, save, delete],
+        code_rect_full,
+        code_rect_tabbed,
+        buttons: [back, save, delete],
     }));
     script_show_index();
+}
+
+/// Sync the active right-hand editor text view into its backing buffer.
+fn script_sync_active_buffer() {
+    let text = SCRIPT_PANE.with_borrow(|pane| pane.as_ref().map(|p| p.code.string().to_string())).unwrap_or_default();
+    if SCRIPT_TAB.get() == 0 {
+        SCRIPT_CODE_BUF.set(text);
+    } else {
+        SCRIPT_PROGRAM.with_borrow_mut(|prog| {
+            if let Some(p) = prog {
+                if p.text != text {
+                    p.text = text;
+                    p.dirty = true;
+                }
+            }
+        });
+    }
+}
+
+/// Show the `Script | Card program` switcher when a card program is present,
+/// resizing the editor scroll view to make room for it.
+fn script_sync_tab_visibility() {
+    let has_program = SCRIPT_PROGRAM.with_borrow(Option::is_some);
+    SCRIPT_PANE.with_borrow(|pane| {
+        let Some(p) = pane else { return };
+        let editor_open = p.index.isHidden();
+        if !editor_open {
+            p.tabs.setHidden(true);
+            return;
+        }
+        p.tabs.setHidden(!has_program);
+        p.code_scroll.setFrame(if has_program { p.code_rect_tabbed } else { p.code_rect_full });
+        if let Some(name) = SCRIPT_PROGRAM.with_borrow(|prog| prog.as_ref().map(|p| p.name.clone())) {
+            p.tabs.setLabel_forSegment(&ns(&name), 1);
+        } else {
+            p.tabs.setLabel_forSegment(&ns("Card program"), 1);
+        }
+    });
+    if !has_program && SCRIPT_TAB.get() != 0 {
+        script_switch_tab(0);
+    }
+}
+
+fn script_switch_tab(tab: usize) {
+    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
+        return;
+    }
+    let tab = if tab == 1 && SCRIPT_PROGRAM.with_borrow(Option::is_some) { 1 } else { 0 };
+    if SCRIPT_TAB.get() == tab {
+        return;
+    }
+    script_sync_active_buffer();
+    SCRIPT_TAB.set(tab);
+    let shown = if tab == 0 {
+        SCRIPT_CODE_BUF.with_borrow(|s| s.clone())
+    } else {
+        SCRIPT_PROGRAM.with_borrow(|p| p.as_ref().map(|p| p.text.clone()).unwrap_or_default())
+    };
+    SCRIPT_PANE.with_borrow(|pane| {
+        if let Some(p) = pane {
+            p.tabs.setSelectedSegment(tab as NSInteger);
+            p.code.setString(&ns(&shown));
+        }
+    });
 }
 
 /// Size the message box to what is typed in it, between one line and about
@@ -1687,11 +1852,31 @@ fn script_open(saved: Option<scripts::Saved>) {
     if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
         return;
     }
+    let code = saved.as_ref().and_then(scripts::read).unwrap_or_default();
+    let alias_text = saved.as_ref().map(|s| s.alias.clone()).unwrap_or_default();
+    SCRIPT_CODE_BUF.set(code.clone());
+    SCRIPT_LOADED_CODE.set(code.clone());
+    SCRIPT_LOADED_ALIAS.set(alias_text.clone());
+    SCRIPT_BACK_WARNED.set(false);
+    SCRIPT_TAB.set(0);
+    let program = saved
+        .as_ref()
+        .and_then(|s| scripts::card_program(s.card.as_deref()))
+        .and_then(|name| {
+            crate::cards::read_program(&name).map(|text| ScriptProgramState {
+                name,
+                loaded: Some(text.clone()),
+                text,
+                dirty: false,
+            })
+        });
+    SCRIPT_PROGRAM.set(program);
+    SCRIPT_OPEN.set(saved);
     SCRIPT_PANE.with_borrow(|pane| {
         let Some(p) = pane else { return };
-        let code = saved.as_ref().and_then(scripts::read).unwrap_or_default();
-        p.alias.setStringValue(&ns(saved.as_ref().map(|s| s.alias.as_str()).unwrap_or("")));
+        p.alias.setStringValue(&ns(&alias_text));
         p.code.setString(&ns(&code));
+        p.tabs.setSelectedSegment(0);
         p.input.setString(&ns(""));
         p.index.setHidden(true);
         for view in &p.editor {
@@ -1702,30 +1887,39 @@ fn script_open(saved: Option<scripts::Saved>) {
             window.makeFirstResponder(Some(&p.input));
         }
     });
-    let program = saved.as_ref().and_then(|s| scripts::card_program(s.card.as_deref())).and_then(|name| crate::cards::read_program(&name).map(|text| (name, text)));
-    SCRIPT_PROGRAM.set(program);
-    SCRIPT_OPEN.set(saved);
+    script_sync_tab_visibility();
     script_chat_reset();
+}
+
+/// Refresh the saved-scripts list in place, only when the index is currently visible.
+fn script_refresh_index_if_visible() {
+    let visible = SCRIPT_PANE.with_borrow(|p| p.as_ref().is_some_and(|p| !p.index.isHidden()));
+    if visible {
+        script_show_index();
+    }
 }
 
 // ---- the conversation
 
 fn script_chat_reset() {
-    SCRIPT_CHAT.set(vec![(false, CHAT_HELLO.to_string())]);
+    SCRIPT_CHAT.set(vec![ChatEntry { user: false, text: CHAT_HELLO.to_string(), in_history: false }]);
     script_input_layout();
 }
 
 /// The user said something (`user`), or the assistant or the page did.
-fn script_chat_push(user: bool, text: &str) {
-    SCRIPT_CHAT.with_borrow_mut(|chat| chat.push((user, text.to_string())));
+fn script_chat_push(user: bool, text: &str, in_history: bool) {
+    SCRIPT_CHAT.with_borrow_mut(|chat| chat.push(ChatEntry { user, text: text.to_string(), in_history }));
     script_chat_draw();
 }
 
-/// Replace the last thing said: "Writing…" becomes what was written.
-fn script_chat_settle(text: &str) {
+/// Replace the last thing said: "Thinking…" becomes what was written.
+fn script_chat_settle(text: &str, in_history: bool) {
     SCRIPT_CHAT.with_borrow_mut(|chat| match chat.last_mut() {
-        Some((false, last)) => *last = text.to_string(),
-        _ => chat.push((false, text.to_string())),
+        Some(last) if !last.user => {
+            last.text = text.to_string();
+            last.in_history = in_history;
+        }
+        _ => chat.push(ChatEntry { user: false, text: text.to_string(), in_history }),
     });
     script_chat_draw();
 }
@@ -1743,15 +1937,15 @@ fn script_chat_draw() {
         // Each bubble: whose, its label, and the label's size.
         let laid: Vec<(bool, Retained<NSTextField>, NSSize)> = SCRIPT_CHAT.with_borrow(|chat| {
             chat.iter()
-                .map(|(user, text)| {
-                    let l = label(text, 12.0, false, mtm);
+                .map(|entry| {
+                    let l = label("", 12.0, false, mtm);
                     l.setSelectable(true);
-                    if *user {
-                        l.setTextColor(Some(&NSColor::whiteColor()));
-                    }
+                    l.setAllowsEditingTextAttributes(true);
+                    let attr = crate::markdown::attributed(&entry.text, 12.0, entry.user, mtm);
+                    l.setAttributedStringValue(&attr);
                     let bounds = NSRect::new(NSPoint::ZERO, NSSize::new(widest - 2.0 * PAD_X, 10_000.0));
                     let size = l.cell().map(|c| c.cellSizeForBounds(bounds)).unwrap_or(NSSize::new(60.0, 16.0));
-                    (*user, l, size)
+                    (entry.user, l, size)
                 })
                 .collect()
         });
@@ -1782,31 +1976,74 @@ fn script_chat_draw() {
 
 // ---- sending, saving, deleting
 
-/// The alias and the script as they are on the page now.
+/// The alias and the AppleScript as they are on the page now.
 fn script_texts() -> Option<(String, String)> {
-    SCRIPT_PANE.with_borrow(|pane| {
-        let pane = pane.as_ref()?;
-        Some((pane.alias.stringValue().to_string(), pane.code.string().to_string().trim().to_string()))
-    })
+    script_sync_active_buffer();
+    let alias = SCRIPT_PANE.with_borrow(|pane| pane.as_ref().map(|p| p.alias.stringValue().to_string()))?;
+    let code = SCRIPT_CODE_BUF.with_borrow(|c| c.trim().to_string());
+    Some((alias, code))
 }
 
-/// The assistant in the conversation: Ask's default.
+/// Whether the editor holds unsaved changes compared to what was loaded.
+fn script_has_unsaved() -> bool {
+    let Some((alias, code)) = script_texts() else { return false };
+    let loaded_alias = SCRIPT_LOADED_ALIAS.with_borrow(|s| s.clone());
+    let loaded_code = SCRIPT_LOADED_CODE.with_borrow(|s| s.trim().to_string());
+    let prog_dirty = SCRIPT_PROGRAM.with_borrow(|p| p.as_ref().is_some_and(|p| p.dirty));
+    alias.trim() != loaded_alias.trim() || code != loaded_code || prog_dirty
+}
+
+/// The assistant in the conversation: Ask's default, from the live config.
 fn script_tool() -> (String, Vec<String>) {
-    let ask = config::load(None).config.ask;
-    let command = ask.tools.get(&ask.default).cloned().unwrap_or_default();
+    let ask = controller().map(|c| c.config().ask).unwrap_or_else(|| config::load(None).config.ask);
+    let mut command = ask.tools.get(&ask.default).cloned().unwrap_or_default();
+    // When invoking Claude for script authoring, disable built-in tools at the CLI level
+    // so it only returns text (leaving the user's shared [ask.tools] untouched).
+    let is_claude = command
+        .first()
+        .and_then(|p| std::path::Path::new(p).file_name())
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "claude");
+    if is_claude && !command.iter().any(|a| a == "--tools" || a.starts_with("--tools=")) {
+        command.push("--tools".to_string());
+        command.push(String::new());
+    }
     (crate::ui::display_name(&ask.default), command)
 }
 
-/// Start waiting on `work`, saying what is going on: the buttons are off
-/// until it is done.
-fn script_begin(work: ScriptWork, saying: &str) {
-    SCRIPT_WORK.set(Some(work));
-    script_chat_push(false, saying);
+/// Toggle editor controls while background work is in flight.
+/// During `Answering`, the send button becomes a Cancel button and stays enabled.
+fn script_set_busy(busy: bool, cancellable: bool) {
     SCRIPT_PANE.with_borrow(|pane| {
-        for button in pane.iter().flat_map(|pane| &pane.buttons) {
-            button.setEnabled(false);
+        let Some(pane) = pane else { return };
+        for button in &pane.buttons {
+            button.setEnabled(!busy);
+        }
+        pane.tabs.setEnabled(!busy);
+        pane.alias.setEditable(!busy);
+        pane.code.setEditable(!busy);
+        if busy && cancellable {
+            pane.send.setEnabled(true);
+            pane.send.setImage(symbol("stop.circle.fill", 22.0).as_deref());
+            pane.send.setContentTintColor(Some(&NSColor::systemRedColor()));
+            pane.send.setToolTip(Some(&ns("Cancel")));
+        } else {
+            pane.send.setEnabled(!busy);
+            pane.send.setImage(symbol("arrow.up.circle.fill", 22.0).as_deref());
+            pane.send.setContentTintColor(Some(&NSColor::controlAccentColor()));
+            pane.send.setToolTip(Some(&ns("Send (Return). Shift-Return starts a new line.")));
         }
     });
+}
+
+/// Start waiting on `work`, saying what is going on: editor controls are locked
+/// until it is done.
+fn script_begin(work: ScriptWork, saying: &str) {
+    let cancellable = matches!(work, ScriptWork::Answering(_));
+    SCRIPT_WORK.set(Some(work));
+    SCRIPT_BACK_WARNED.set(false);
+    script_chat_push(false, saying, false);
+    script_set_busy(true, cancellable);
     if SCRIPT_TIMER.with_borrow(|t| t.is_none()) {
         let t = target();
         let timer = unsafe {
@@ -1814,6 +2051,20 @@ fn script_begin(work: ScriptWork, saying: &str) {
         };
         SCRIPT_TIMER.set(Some(timer));
     }
+}
+
+/// Cancel an in-flight assistant request and unlock the editor immediately.
+fn script_cancel() {
+    if !SCRIPT_WORK.with_borrow(|w| matches!(w, Some(ScriptWork::Answering(_)))) {
+        return;
+    }
+    // Dropping `ScriptWork::Answering(request)` kills the child process.
+    SCRIPT_WORK.set(None);
+    if let Some(timer) = SCRIPT_TIMER.take() {
+        timer.invalidate();
+    }
+    script_set_busy(false, false);
+    script_chat_settle("Cancelled.", false);
 }
 
 /// Send what is in the message box to the assistant, with the script as it
@@ -1828,77 +2079,211 @@ fn script_send() {
         return;
     }
     let code = script_texts().map(|(_, code)| code).unwrap_or_default();
-    // The greeting and what the page itself said are not part of it.
-    let earlier: Vec<(bool, String)> = SCRIPT_CHAT.with_borrow(|chat| chat.iter().skip(1).cloned().collect());
+    // Only actual user/assistant turns, compile errors, and risk verdicts go along.
+    let earlier: Vec<(bool, String)> = SCRIPT_CHAT.with_borrow(|chat| {
+        chat.iter().filter(|e| e.in_history).map(|e| (e.user, e.text.clone())).collect()
+    });
     // Its card program goes along while the script still names it.
     let named = scripts::card_program(scripts::card(&code).as_deref());
-    let program = SCRIPT_PROGRAM.with_borrow(|p| p.clone()).filter(|(name, _)| named.as_deref() == Some(name));
-    let prompt = scripts::prompt(&code, program.as_ref().map(|(name, text)| (name.as_str(), text.as_str())), &earlier, &message);
+    let program = SCRIPT_PROGRAM
+        .with_borrow(|p| p.clone())
+        .filter(|p| named.as_deref() == Some(p.name.as_str()));
+    let prompt = scripts::prompt(
+        &code,
+        program.as_ref().map(|p| (p.name.as_str(), p.text.as_str())),
+        &earlier,
+        &message,
+    );
     let (name, command) = script_tool();
     SCRIPT_PANE.with_borrow(|pane| {
         if let Some(pane) = pane {
             pane.input.setString(&ns(""));
         }
     });
-    script_chat_push(true, &message);
+    script_chat_push(true, &message, true);
     script_input_layout();
     match ask::start_prompt(&command, &prompt) {
         Ok(request) => script_begin(ScriptWork::Answering(request), &format!("{name} is thinking…")),
-        Err(error) => script_chat_push(false, &format!("{name} could not be started: {error}")),
+        Err(error) => script_chat_push(false, &format!("{name} could not be started: {error}"), false),
     }
 }
 
 /// Something the page has to say: said once, not stacked up by repeated clicks.
 fn script_remind(text: &str) {
-    let repeated = SCRIPT_CHAT.with_borrow(|chat| chat.last().is_some_and(|(user, last)| !user && last == text));
+    let repeated = SCRIPT_CHAT.with_borrow(|chat| chat.last().is_some_and(|last| !last.user && last.text == text));
     if !repeated {
-        script_chat_push(false, text);
+        script_chat_push(false, text, false);
     }
 }
 
-/// Save: the script is compiled first, without being run, and kept only if
-/// it compiles.
+/// Return to the scripts index; require a second click when there are unsaved changes.
+fn script_back() {
+    if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
+        return;
+    }
+    if script_has_unsaved() && !SCRIPT_BACK_WARNED.get() {
+        SCRIPT_BACK_WARNED.set(true);
+        script_remind("Unsaved changes. Save, or click ‹ All Scripts again to discard.");
+        return;
+    }
+    SCRIPT_BACK_WARNED.set(false);
+    script_show_index();
+}
+
+/// Show a non-blocking sheet attached to the Settings window (never `runModal`)
+/// and invoke `on_confirm` only when the primary action button is chosen.
+fn confirm_sheet(title: &str, message: &str, confirm_label: &str, on_confirm: impl Fn() + 'static) {
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    let window = WINDOW.with_borrow(|w| w.clone());
+    let Some(window) = window else {
+        on_confirm();
+        return;
+    };
+    let alert = NSAlert::new(mtm);
+    alert.setAlertStyle(NSAlertStyle::Warning);
+    alert.setMessageText(&ns(title));
+    alert.setInformativeText(&ns(message));
+    let confirm = alert.addButtonWithTitle(&ns(confirm_label));
+    let cancel = alert.addButtonWithTitle(&ns("Cancel"));
+    // Make Cancel the default key equivalent so Return does not accidentally overwrite.
+    confirm.setKeyEquivalent(&ns(""));
+    cancel.setKeyEquivalent(&ns("\r"));
+    let block = block2::RcBlock::new(move |response: objc2_app_kit::NSModalResponse| {
+        if response == NSAlertFirstButtonReturn {
+            on_confirm();
+        }
+    });
+    alert.beginSheetModalForWindow_completionHandler(&window, Some(&block));
+}
+
+/// Save: validate alias, card program, and conflicts, then compile before writing.
 fn script_save() {
     if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
         return;
     }
     let Some((alias, code)) = script_texts() else { return };
     let Some(alias) = scripts::tidy_alias(&alias) else {
-        script_remind("Give it an alias first, top right: one word of letters, digits, - and _ (and not “script”).");
+        script_remind("Give it an alias first, top right: 2–32 chars of letters, digits, - and _, with at least one letter or digit (and not “script”).");
         return;
     };
     if code.is_empty() {
         script_remind("There is no script to save yet.");
         return;
     }
-    let check = scripts::check_in_background(&code);
-    script_begin(ScriptWork::Saving { alias, code, check }, "Checking that it compiles…");
+    let open_alias = SCRIPT_OPEN.with_borrow(|o| o.as_ref().map(|s| s.alias.clone()));
+    let named_card = scripts::card_program(scripts::card(&code).as_deref());
+    // Resolve card program state: if the user renamed `-- card: a.sh` to `b.sh`,
+    // carry the editor's program text over to the new name and mark it dirty.
+    let program = match named_card.as_deref() {
+        Some(prog_name) => {
+            let current = SCRIPT_PROGRAM.with_borrow(|p| p.clone());
+            match current {
+                Some(p) if p.name == prog_name => Some(p),
+                Some(mut p) => {
+                    p.name = prog_name.to_string();
+                    p.loaded = crate::cards::read_program(prog_name);
+                    p.dirty = true;
+                    Some(p)
+                }
+                None if crate::cards::program_exists(prog_name) => None,
+                None => {
+                    script_remind(&format!("-- card: {prog_name} names a card program that has not been written yet. Ask the assistant to write it or remove the card line."));
+                    return;
+                }
+            }
+        }
+        None => None,
+    };
+
+    // Check for alias collisions (exact or normalized via `plain()`), built-in keyword
+    // shadowing, or shared/externally-modified card programs.
+    let mut warnings: Vec<String> = Vec::new();
+    let existing = scripts::list();
+    if let Some(clash) = existing.iter().find(|s| {
+        open_alias.as_deref() != Some(s.alias.as_str()) && (s.alias == alias || scripts::same_invocation(&s.alias, &alias))
+    }) {
+        if clash.alias == alias {
+            warnings.push(format!("Another script named “{}” already exists and will be overwritten.", clash.alias));
+        } else {
+            warnings.push(format!("“{alias}” invokes the same word as existing script “{}”.", clash.alias));
+        }
+    }
+    if let Some(kw) = scripts::shadows_keyword(&alias) {
+        warnings.push(format!("“{alias}” matches the built-in “{kw}” command, so it may be shadowed in search."));
+    }
+    if let Some(ref p) = program {
+        if p.dirty {
+            let shared = scripts::other_scripts_using_card(&p.name, open_alias.as_deref());
+            if !shared.is_empty() {
+                warnings.push(format!("Card program “{}” is also used by: {}. Saving will update it for all of them.", p.name, shared.join(", ")));
+            }
+            if let Some(disk) = crate::cards::read_program(&p.name) {
+                if p.loaded.as_deref() != Some(disk.as_str()) {
+                    warnings.push(format!("Card program “{}” was modified on disk since you opened it. Saving will overwrite those changes.", p.name));
+                }
+            }
+        }
+    }
+
+    let start_save = move || {
+        let check = scripts::check_in_background(&code);
+        script_begin(
+            ScriptWork::Saving { alias: alias.clone(), code: code.clone(), program: program.clone(), check },
+            "Checking that it compiles…",
+        );
+    };
+
+    if warnings.is_empty() {
+        start_save();
+    } else {
+        confirm_sheet("Save anyway?", &warnings.join("\n\n"), "Save", start_save);
+    }
 }
 
 fn script_delete() {
     if SCRIPT_WORK.with_borrow(|w| w.is_some()) {
         return;
     }
-    // A new one that was never saved is only put aside.
+    // A new one that was never saved is only put aside; a saved one goes to Trash.
     if let Some(saved) = SCRIPT_OPEN.take() {
+        let old_card = saved.card.clone();
         scripts::delete(&saved);
-        event_log(&format!("script {}: deleted", saved.alias));
+        if let Some(named) = old_card.as_deref() {
+            if !scripts::list().iter().any(|other| other.card.as_deref() == Some(named)) {
+                crate::cardwindow::close(named);
+                crate::cards::invalidate(named);
+            }
+        }
+        event_log(&format!("script {}: moved to Trash", saved.alias));
+        if let Some(c) = controller() {
+            c.invalidate_scripts();
+        }
     }
+    SCRIPT_BACK_WARNED.set(false);
     script_show_index();
 }
 
-/// What is said about a script that compiles.
+/// What is said about a script (and its card program) that compiles.
 fn script_verdict(code: &str) -> String {
-    let risks = scripts::risks(code);
-    if risks.is_empty() { "It compiles.".to_string() } else { format!("It compiles. Note: it {}.", risks.join(", ")) }
+    let mut risks = scripts::risks(code);
+    if let Some(named) = scripts::card_program(scripts::card(code).as_deref()) {
+        if let Some(prog) = SCRIPT_PROGRAM.with_borrow(|p| p.clone()).filter(|p| p.name == named) {
+            risks.extend(crate::cards::program_risks(&prog.text));
+        }
+    }
+    if risks.is_empty() {
+        "It compiles.".to_string()
+    } else {
+        format!("It compiles. Note: it {}.", risks.join(", "))
+    }
 }
 
 fn script_tick() {
     // Set when a save went through: the page then goes back to the list.
     let mut saved_now = false;
-    // What to say now that the work is done; `None` while it is still going.
-    let done: Option<String> = match SCRIPT_WORK.take() {
-        None => Some(String::new()),
+    // What to say now that the work is done, and whether the assistant should see it in `earlier`.
+    let done: Option<(String, bool)> = match SCRIPT_WORK.take() {
+        None => Some((String::new(), false)),
         Some(ScriptWork::Answering(request)) => {
             let late = (request.started.elapsed() > ask::DEADLINE).then(|| Err("no answer in time".to_string()));
             match request.poll().or(late) {
@@ -1906,92 +2291,139 @@ fn script_tick() {
                     SCRIPT_WORK.set(Some(ScriptWork::Answering(request)));
                     None
                 }
-                Some(Err(error)) => Some(format!("No answer: {error}")),
+                Some(Err(error)) => Some((format!("No answer: {error}"), false)),
                 Some(Ok(output)) => {
                     let scripts::Reply { script, program, mut said } = scripts::split(&output);
-                    // A card program is shown in full here, where it can be
-                    // read before the script is saved: it is not on the right.
                     if let Some((name, text)) = program {
-                        said = format!("{said}\nThe card program {name}, which the launcher runs whenever the row is shown:\n\n{text}").trim().to_string();
-                        SCRIPT_PROGRAM.set(Some((name, text)));
+                        let loaded = crate::cards::read_program(&name);
+                        SCRIPT_PROGRAM.set(Some(ScriptProgramState { name: name.clone(), text: text.clone(), loaded, dirty: true }));
+                        // If the user is currently viewing the card program tab, update it live.
+                        if SCRIPT_TAB.get() == 1 {
+                            SCRIPT_PANE.with_borrow(|pane| {
+                                if let Some(pane) = pane {
+                                    pane.code.setString(&ns(&text));
+                                }
+                            });
+                        }
+                        script_sync_tab_visibility();
+                        let syntax_note = match crate::cards::check_program(&text) {
+                            Ok(None) => String::new(),
+                            Ok(Some(note)) => format!(" ({note})"),
+                            Err(err) => format!(" — syntax error: {err}"),
+                        };
+                        let note = format!("Card program {name} is on the {name} tab{syntax_note}. It runs whenever the row is shown.");
+                        said = if said.is_empty() { note } else { format!("{said}\n{note}") };
                     }
                     match script {
-                    None if said.is_empty() => Some("The assistant said nothing. Try again.".to_string()),
-                    // Words only: an answer, or a review.
-                    None => Some(said),
-                    Some(code) => {
-                        SCRIPT_PANE.with_borrow(|pane| {
-                            if let Some(pane) = pane {
-                                pane.code.setString(&ns(&code));
+                        None if said.is_empty() => Some(("The assistant said nothing. Try again.".to_string(), false)),
+                        // Words only: an answer, a review, or card-program-only update.
+                        None => Some((said, true)),
+                        Some(code) => {
+                            SCRIPT_CODE_BUF.set(code.clone());
+                            if SCRIPT_TAB.get() == 0 {
+                                SCRIPT_PANE.with_borrow(|pane| {
+                                    if let Some(pane) = pane {
+                                        pane.code.setString(&ns(&code));
+                                    }
+                                });
                             }
-                        });
-                        let check = scripts::check_in_background(&code);
-                        SCRIPT_WORK.set(Some(ScriptWork::Checking { said, check }));
-                        script_chat_settle("Written. Checking that it compiles…");
-                        None
-                    }
+                            let check = scripts::check_in_background(&code);
+                            SCRIPT_WORK.set(Some(ScriptWork::Checking { said, code, check }));
+                            script_chat_settle("Written. Checking that it compiles…", false);
+                            script_set_busy(true, false);
+                            None
+                        }
                     }
                 }
             }
         }
-        Some(ScriptWork::Checking { said, check }) => {
+        Some(ScriptWork::Checking { said, code, check }) => {
             let said = if said.is_empty() { "The script is on the right.".to_string() } else { said };
             match check.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    SCRIPT_WORK.set(Some(ScriptWork::Checking { said, check }));
+                    SCRIPT_WORK.set(Some(ScriptWork::Checking { said, code, check }));
                     None
                 }
-                Err(_) => Some(format!("{said}\nIt could not be checked.")),
-                Ok(Err(error)) => Some(format!("{said}\nIt does not compile yet ({error}). Tell me what to fix.")),
-                Ok(Ok(())) => {
-                    let code = script_texts().map(|(_, code)| code).unwrap_or_default();
-                    Some(format!("{said}\n{}", script_verdict(&code)))
-                }
+                Err(_) => Some((format!("{said}\nIt could not be checked."), true)),
+                Ok(Err(error)) => Some((format!("{said}\nIt does not compile yet ({error}). Tell me what to fix."), true)),
+                Ok(Ok(())) => Some((format!("{said}\n{}", script_verdict(&code)), true)),
             }
         }
-        Some(ScriptWork::Saving { alias, code, check }) => match check.try_recv() {
+        Some(ScriptWork::Saving { alias, code, program, check }) => match check.try_recv() {
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                SCRIPT_WORK.set(Some(ScriptWork::Saving { alias, code, check }));
+                SCRIPT_WORK.set(Some(ScriptWork::Saving { alias, code, program, check }));
                 None
             }
-            Err(_) => Some("It could not be checked, so it was not saved.".to_string()),
-            Ok(Err(error)) => Some(format!("Not saved: it does not compile ({error}).")),
-            Ok(Ok(())) => match scripts::save(&alias, &code) {
-                Ok(path) => {
-                    event_log(&format!("script {alias}: saved"));
-                    // Saved under another alias, it has moved: the old file goes.
-                    if let Some(old) = SCRIPT_OPEN.take().filter(|old| old.alias != alias) {
-                        scripts::delete(&old);
-                    }
-                    let (description, icon, card) = (scripts::description(&code), scripts::icon(&code), scripts::card(&code));
-                    // The card program it names is kept with it.
-                    let named = scripts::card_program(card.as_deref());
-                    if let Some((name, text)) = SCRIPT_PROGRAM.with_borrow(|p| p.clone()).filter(|(name, _)| named.as_deref() == Some(name)) {
-                        if let Err(error) = crate::cards::save_program(&name, &text) {
-                            event_log(&format!("script {alias}: card program {name} not saved: {error}"));
+            Err(_) => Some(("It could not be checked, so it was not saved.".to_string(), false)),
+            Ok(Err(error)) => Some((format!("Not saved: it does not compile ({error})."), true)),
+            Ok(Ok(())) => {
+                // Stage & validate card program first so we never commit a half-broken save.
+                let mut prog_err: Option<String> = None;
+                if let Some(ref p) = program {
+                    if p.dirty {
+                        if let Err(err) = crate::cards::check_program(&p.text) {
+                            prog_err = Some(format!("Not saved: card program {} has a syntax error ({err}).", p.name));
+                        } else if let Err(err) = crate::cards::save_program(&p.name, &p.text) {
+                            prog_err = Some(format!("Not saved: card program {} could not be saved ({err}).", p.name));
                         }
                     }
-                    SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description, icon, card, keep: scripts::keeps(&code) }));
-                    saved_now = true;
-                    Some(String::new())
                 }
-                Err(error) => Some(format!("Not saved: {error}")),
-            },
+                if let Some(err) = prog_err {
+                    Some((err, true))
+                } else {
+                    match scripts::save(&alias, &code) {
+                        Ok(path) => {
+                            event_log(&format!("script {alias}: saved"));
+                            let old = SCRIPT_OPEN.take();
+                            let (description, icon, card) = (scripts::description(&code), scripts::icon(&code), scripts::card(&code));
+                            // Clean up old alias file (on rename) and any now-unreferenced card program.
+                            if let Some(old) = old {
+                                if old.alias != alias {
+                                    crate::cards::move_to_trash(&old.path);
+                                }
+                                if old.card != card {
+                                    scripts::trash_card_if_unreferenced(old.card.as_deref());
+                                    if let Some(old_card) = old.card.as_deref() {
+                                        if !scripts::list().iter().any(|s| s.card.as_deref() == Some(old_card)) {
+                                            crate::cardwindow::close(old_card);
+                                            crate::cards::invalidate(old_card);
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(ref p) = program {
+                                SCRIPT_PROGRAM.set(Some(ScriptProgramState {
+                                    name: p.name.clone(),
+                                    text: p.text.clone(),
+                                    loaded: Some(p.text.clone()),
+                                    dirty: false,
+                                }));
+                            }
+                            SCRIPT_OPEN.set(Some(scripts::Saved { alias: alias.clone(), path, description, icon, card, keep: scripts::keeps(&code) }));
+                            SCRIPT_LOADED_ALIAS.set(alias);
+                            SCRIPT_LOADED_CODE.set(code);
+                            SCRIPT_BACK_WARNED.set(false);
+                            if let Some(c) = controller() {
+                                c.invalidate_scripts();
+                            }
+                            saved_now = true;
+                            Some((String::new(), false))
+                        }
+                        Err(error) => Some((format!("Not saved: {error}"), false)),
+                    }
+                }
+            }
         },
     };
-    let Some(text) = done else { return };
+    let Some((text, in_history)) = done else { return };
     if let Some(timer) = SCRIPT_TIMER.take() {
         timer.invalidate();
     }
-    SCRIPT_PANE.with_borrow(|pane| {
-        for button in pane.iter().flat_map(|pane| &pane.buttons) {
-            button.setEnabled(true);
-        }
-    });
+    script_set_busy(false, false);
     if saved_now {
         script_show_index();
     } else if !text.is_empty() {
-        script_chat_settle(&text);
+        script_chat_settle(&text, in_history);
     }
 }
 
@@ -2114,6 +2546,7 @@ fn build(mtm: MainThreadMarker) -> Retained<SettingsWindow> {
         tabs.addTabViewItem(&item);
     }
     window.setContentViewController(Some(&tabs));
+    TABS.set(Some(tabs));
     window.center();
     window
 }
@@ -2127,9 +2560,26 @@ pub fn show(controller: &Controller) {
         w
     });
     sync_from(&controller.config());
+    script_refresh_index_if_visible();
     // An agent app has to be made active for its window to take the keyboard.
     NSApplication::sharedApplication(mtm).activate();
     window.makeKeyAndOrderFront(None);
+}
+
+/// Open Settings directly on the Scripts plugin and open `alias` in its editor.
+pub fn reveal_script(controller: &Controller, alias: &str) {
+    show(controller);
+    TABS.with_borrow(|tabs| {
+        if let Some(tabs) = tabs {
+            tabs.setSelectedTabViewItemIndex(2);
+        }
+    });
+    if let Some(idx) = crate::plugins::all().position(|m| m.id == "scripts") {
+        select_plugin(idx as NSInteger);
+    }
+    if let Some(saved) = scripts::list().into_iter().find(|s| s.alias == alias) {
+        script_open(Some(saved));
+    }
 }
 
 // ---------------------------------------------------------------- key/value lists
@@ -2377,12 +2827,12 @@ pub fn snapshot(controller: &Controller, dir: &str) {
             pane.alias.setStringValue(&ns("quitall"));
             pane.code.setString(&ns("tell application \"System Events\"\n\tset openApps to name of every application process whose background only is false\nend tell\nrepeat with appName in openApps\n\tif appName is not in {\"Finder\", \"Terminal\"} then\n\t\ttell application appName to quit\n\tend if\nend repeat"));
         });
-        script_chat_push(true, "quit every app except Finder");
-        script_chat_push(false, "It asks every app with a window to quit, except Finder.\nIt compiles.");
-        script_chat_push(true, "also leave Terminal open");
-        script_chat_push(false, "Terminal now stays open as well.\nIt compiles.");
-        script_chat_push(true, "review it");
-        script_chat_push(false, "Lists every app with a window, then asks each one except Finder and Terminal to quit.\nControls: System Events, and every open app.\nApps with unsaved documents will ask before closing; nothing is deleted.\nSAFE TO RUN");
+        script_chat_push(true, "quit every app except Finder", true);
+        script_chat_push(false, "Asks every app with a window to quit, except **Finder**.\n*It compiles.*", true);
+        script_chat_push(true, "also leave Terminal open", true);
+        script_chat_push(false, "`Terminal` now stays open as well.\n*It compiles.*", true);
+        script_chat_push(true, "review it", true);
+        script_chat_push(false, "### Review\n- Lists every windowed app via **System Events**\n- Quits each except `Finder` and `Terminal`\n- Apps with unsaved documents ask first; nothing is deleted\n\n**SAFE TO RUN**", true);
         if let Some(text) = std::env::var_os("RS_SAMPLE_MESSAGE") {
             SCRIPT_PANE.with_borrow(|pane| {
                 if let Some(pane) = pane {

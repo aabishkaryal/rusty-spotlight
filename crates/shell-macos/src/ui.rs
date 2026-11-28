@@ -279,7 +279,7 @@ enum Kind {
     Notice { path: String },
     /// The tool's answer: Return copies it.
     Answer { tool: String, text: String, height: f64, truncated: bool },
-    /// The card under a script's row (see `cards`). Return on it runs the script.
+    /// The card under a script's row (see `cards`). Clicking it keeps the card open in a window.
     Card { saved: scripts::Saved },
     /// A clipboard item. Return puts it back on the clipboard.
     Clip { id: String, pinned: bool, image: bool, icon_path: Option<String> },
@@ -315,6 +315,8 @@ enum Act {
     OpenUrl(String),
     Brew { verb: brew::Verb, token: String, title: String, cask: bool },
     DeleteScript(scripts::Saved),
+    /// Open Settings directly on this script's editor.
+    EditScript(String),
     /// Open the script's card in a window of its own, kept up to date.
     KeepCard(scripts::Saved),
     /// Run a script whose Return keeps its card open instead.
@@ -1121,14 +1123,20 @@ impl Controller {
 
     pub fn dismiss(&self) {
         self.cancel_ask();
+        let s = self.ivars();
         // Scripts are saved in Settings; the next showing reads them again.
-        self.ivars().script_list.borrow_mut().take();
+        s.script_list.borrow_mut().take();
+        if let Some(timer) = s.card_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+        if s.rows.borrow().iter().any(|r| r.id == "notice:script") {
+            scripts::clear_last_failure();
+        }
         self.cancel_files();
         // How a brew job ended has been seen once it was on screen.
         if self.showing_brew() {
-            self.ivars().brew_done.borrow_mut().take();
+            s.brew_done.borrow_mut().take();
         }
-        let s = self.ivars();
         // The catalogue is only held while a brew search is open.
         s.brew_data.borrow_mut().take();
         // File results are for this showing only: files appear, move and go.
@@ -1301,6 +1309,18 @@ impl Controller {
         let items = self.scan_apps();
         *s.items.borrow_mut() = items;
         self.sync_optional_plugins();
+        if s.panel.isVisible() && s.actions.borrow().is_none() {
+            self.present_inner(false);
+        }
+    }
+
+    /// Clear the cached script list (called when Settings saves or deletes a script).
+    pub fn invalidate_scripts(&self) {
+        let s = self.ivars();
+        s.script_list.borrow_mut().take();
+        if s.panel.isVisible() && s.actions.borrow().is_none() {
+            self.present_inner(false);
+        }
     }
 
     /// The shortcut that opens straight into `mode`: none while its plugin is off.
@@ -1335,6 +1355,15 @@ impl Controller {
             s.brew_data.borrow_mut().take();
             s.brew_done.borrow_mut().take();
             brew::cancel_fetch();
+        }
+        if !s.plugins.borrow().on("scripts") {
+            crate::cardwindow::close_all();
+            if let Some(timer) = s.card_timer.borrow_mut().take() {
+                timer.invalidate();
+            }
+            s.script_list.borrow_mut().take();
+            cards::clear();
+            scripts::clear_last_failure();
         }
         if clips_on {
             let config = s.config.borrow();
@@ -1546,6 +1575,21 @@ impl Controller {
                     subtitle: Some(error.lines().next().unwrap_or("").to_string()),
                     kind: Kind::Notice { path: path.to_string_lossy().into_owned() },
                 });
+            }
+            if s.plugins.borrow().on("scripts") {
+                if let Some((alias, reason)) = scripts::last_failure() {
+                    let log = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Logs/rusty-spotlight/launcher.log"));
+                    let kind = match log.filter(|p| p.exists()) {
+                        Some(path) => Kind::Notice { path: path.to_string_lossy().into_owned() },
+                        None => Kind::Hint,
+                    };
+                    rows.push(Row {
+                        id: "notice:script".into(),
+                        title: format!("Script “{alias}” could not run"),
+                        subtitle: Some(reason),
+                        kind,
+                    });
+                }
             }
         }
         // The special row leads unless an app is named exactly (FR-22).
@@ -2050,10 +2094,18 @@ impl Controller {
             Kind::Script { saved, .. } | Kind::Card { saved, .. } => {
                 // Whichever of the two Return does not do.
                 match &row.kind {
-                    Kind::Script { argument, .. } if saved.keep => add(format!("Run {}", saved.alias), Act::RunScript(saved.clone(), argument.clone()), "play"),
+                    Kind::Script { argument, .. } if saved.keep => {
+                        let label = if argument.is_empty() {
+                            format!("Run {}", saved.alias)
+                        } else {
+                            format!("Run {} with “{argument}”", saved.alias)
+                        };
+                        add(label, Act::RunScript(saved.clone(), argument.clone()), "play");
+                    }
                     Kind::Script { .. } if saved.card.is_some() => add("Keep Card Open".into(), Act::KeepCard(saved.clone()), "macwindow.on.rectangle"),
                     _ => {}
                 }
+                add("Edit in Settings".into(), Act::EditScript(saved.alias.clone()), "pencil");
                 add("Show in Finder".into(), Act::Reveal(saved.path.to_string_lossy().into_owned()), "folder");
                 add(format!("Delete {}", saved.alias), Act::DeleteScript(saved.clone()), "trash");
             }
@@ -2136,8 +2188,18 @@ impl Controller {
                     crate::cardwindow::open(&saved.alias, named, self.mtm());
                 }
             }
+            Act::EditScript(alias) => {
+                self.dismiss();
+                crate::settings::reveal_script(self, alias);
+            }
             Act::DeleteScript(saved) => {
                 scripts::delete(saved);
+                if let Some(named) = saved.card.as_deref() {
+                    if !scripts::list().iter().any(|other| other.card.as_deref() == Some(named)) {
+                        crate::cardwindow::close(named);
+                        cards::invalidate(named);
+                    }
+                }
                 event_log(&format!("script {}: deleted", saved.alias));
                 s.script_list.borrow_mut().take();
                 self.leave_actions();
@@ -2188,7 +2250,8 @@ impl Controller {
                 Kind::Ask { pending: false, .. } => format!(" — {}", row.title),
                 Kind::Ask { .. } | Kind::Answer { .. } | Kind::Notice { .. } | Kind::Action { .. } | Kind::Hint => String::new(),
                 Kind::Script { saved, .. } if saved.keep => " — Keep Card Open".to_string(),
-                Kind::Script { .. } | Kind::Card { .. } => " — Run Script".to_string(),
+                Kind::Card { .. } => " — Keep Card Open".to_string(),
+                Kind::Script { .. } => " — Run Script".to_string(),
                 Kind::Clip { .. } | Kind::File { .. } => format!(" — {}", row.action()),
                 Kind::Setting { .. } => format!(" — {}", row.action()),
                 Kind::Brew { .. } if row.action().is_empty() => String::new(),
