@@ -60,15 +60,16 @@ fn line_color(style: &str) -> Retained<NSColor> {
 
 /// The card as a table cell `width` wide and `height(card)` tall.
 pub fn build(card: &Card, width: f64, mtm: MainThreadMarker) -> Retained<NSView> {
-    build_tall(card, width, height(card), mtm)
+    build_tall(card, width, height(card), CELL_INSET, mtm)
 }
 
 /// The card `width` wide and `tall` high: a chart takes whatever room is
-/// left under the figures.
-pub fn build_tall(card: &Card, width: f64, tall: f64, mtm: MainThreadMarker) -> Retained<NSView> {
+/// left under the figures. `inset` is how far whatever holds it moves it
+/// right: the launcher's table does, a window does not.
+pub fn build_tall(card: &Card, width: f64, tall: f64, inset: f64, mtm: MainThreadMarker) -> Retained<NSView> {
     let cell = NSView::initWithFrame(NSView::alloc(mtm), NSRect::new(NSPoint::ZERO, NSSize::new(width, tall)));
     // The same edges and corners as the selected row's highlight above it.
-    let frame = NSRect::new(NSPoint::new(9.0 - CELL_INSET, 4.0), NSSize::new(width - 18.0, tall - 8.0));
+    let frame = NSRect::new(NSPoint::new(9.0 - inset, 4.0), NSSize::new(width - 18.0, tall - 8.0));
     let backing = NSBox::initWithFrame(NSBox::alloc(mtm), frame);
     backing.setBoxType(NSBoxType::Custom);
     backing.setTitlePosition(objc2_app_kit::NSTitlePosition::NoTitle);
@@ -90,11 +91,11 @@ pub fn build_tall(card: &Card, width: f64, tall: f64, mtm: MainThreadMarker) -> 
     let title_w = title.frame().size.width.min(w * 0.6);
     place(&title, &cell, x0, top - 47.0, title_w, 32.0);
     let updated_w = if card.updated.is_empty() { 0.0 } else { 130.0 };
-    place(&label(&card.note, 12.0, &secondary, mtm), &cell, x0 + title_w + 8.0, top - 42.0, w - title_w - 8.0 - updated_w, 16.0);
+    place(&label(&card.note, 12.0, &secondary, mtm), &cell, x0 + title_w + 8.0, top - 42.0, w - title_w - 8.0, 16.0);
     if !card.updated.is_empty() {
         let updated = label(&format!("updated {}", card.updated), 10.0, &tertiary, mtm);
         updated.setAlignment(NSTextAlignment::Right);
-        place(&updated, &cell, x0 + w - updated_w, top - 28.0, updated_w, 13.0);
+        place(&updated, &cell, x0 + w - updated_w, top - 24.0, updated_w, 13.0);
     }
     place(&label(&card.text, 12.0, &primary, mtm), &cell, x0, top - 68.0, w, 16.0);
 

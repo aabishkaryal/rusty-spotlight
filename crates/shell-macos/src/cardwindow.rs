@@ -88,7 +88,7 @@ fn draw(window: &mut Open, mtm: MainThreadMarker) {
     let had_chart = window.drawn.is_some() && window.shown.as_ref().is_some_and(|old| old.chart.is_some());
     let tall = if shown.chart.is_some() && had_chart { content.height.max(200.0) } else { cardview::height(shown) };
     let size = NSSize::new(content.width, tall);
-    let view = cardview::build_tall(shown, size.width, size.height, mtm);
+    let view = cardview::build_tall(shown, size.width, size.height, 0.0, mtm);
     if size != content {
         let old = window.panel.frame();
         let new = window.panel.frameRectForContentRect(NSRect::new(NSPoint::ZERO, size));
