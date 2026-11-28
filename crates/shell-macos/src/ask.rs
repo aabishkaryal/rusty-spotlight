@@ -47,9 +47,14 @@ impl Drop for Request {
 /// Start `command` (program followed by arguments; `{question}` marks where
 /// the question goes) and return a handle to poll from the main thread.
 pub fn start(command: &[String], question: &str) -> Result<Request, String> {
+    start_prompt(command, &format!("{INSTRUCTION}{question}"))
+}
+
+/// As `start`, with the whole prompt given: the Scripts plugin's requests
+/// carry their own instructions.
+pub fn start_prompt(command: &[String], prompt: &str) -> Result<Request, String> {
     let (program, args) = command.split_first().ok_or("no command configured")?;
-    let prompt = format!("{INSTRUCTION}{question}");
-    let args: Vec<String> = args.iter().map(|a| a.replace("{question}", &prompt)).collect();
+    let args: Vec<String> = args.iter().map(|a| a.replace("{question}", prompt)).collect();
 
     let scratch = std::env::temp_dir().join("rusty-spotlight-ask");
     std::fs::create_dir_all(&scratch).map_err(|e| e.to_string())?;

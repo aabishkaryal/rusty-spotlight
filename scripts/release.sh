@@ -51,14 +51,16 @@ scripts/bundle.sh "$APP" dist/rusty-spotlight "$ID"
 rm dist/rusty-spotlight
 
 if [ "$MODE" = "--dry-run" ]; then
-  codesign --force --sign - "$APP"
+  codesign --force --options runtime --entitlements packaging/entitlements.plist --sign - "$APP"
   ditto -c -k --keepParent "$APP" "$ZIP"
-  echo "Dry run: $APP (signed for this Mac only), $ZIP"
+  echo "Dry run: $APP (signed for this Mac only, hardened runtime + AppleEvents entitlement), $ZIP"
   exit 0
 fi
 
 # The hardened runtime and a secure timestamp are what notarization asks for.
-codesign --force --options runtime --timestamp --sign "$IDENTITY" "$APP"
+# The entitlement lets saved scripts (the Scripts plugin) control other apps;
+# macOS still asks the user once for each app.
+codesign --force --options runtime --timestamp --entitlements packaging/entitlements.plist --sign "$IDENTITY" "$APP"
 codesign --verify --strict --verbose=2 "$APP"
 
 # Apple checks the zip; the ticket is then attached to the app, so it opens

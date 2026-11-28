@@ -33,7 +33,7 @@ use objc2_foundation::{
 };
 
 use crate::hotkey::Mode;
-use crate::{apps, ask, brew, clipboard, config, files, plugins, store, syssettings};
+use crate::{apps, ask, brew, cards, cardview, clipboard, config, files, plugins, scripts, store, syssettings};
 
 // Sizes in points, measured from Spotlight (docs/REQUIREMENTS.md, section 5.5).
 const PANEL_W: f64 = 640.0;
@@ -279,6 +279,8 @@ enum Kind {
     Notice { path: String },
     /// The tool's answer: Return copies it.
     Answer { tool: String, text: String, height: f64, truncated: bool },
+    /// The card under a script's row (see `cards`). Clicking it keeps the card open in a window.
+    Card { saved: scripts::Saved },
     /// A clipboard item. Return puts it back on the clipboard.
     Clip { id: String, pinned: bool, image: bool, icon_path: Option<String> },
     /// A file or folder from Spotlight. Return opens it.
@@ -288,6 +290,9 @@ enum Kind {
     Brew { token: String, cask: bool, installed: bool, homepage: String },
     /// A System Settings pane or section. Return opens it.
     Setting { url: String, icon: String },
+    /// A saved script. Return runs it, with `argument` (what was typed
+    /// after its alias) if there is one.
+    Script { saved: scripts::Saved, argument: String },
     /// A line of explanation. Return does nothing.
     Hint,
     /// One of the selected row's actions, listed by Command-K (FR-40).
@@ -309,6 +314,13 @@ enum Act {
     ClearClips,
     OpenUrl(String),
     Brew { verb: brew::Verb, token: String, title: String, cask: bool },
+    DeleteScript(scripts::Saved),
+    /// Open Settings directly on this script's editor.
+    EditScript(String),
+    /// Open the script's card in a window of its own, kept up to date.
+    KeepCard(scripts::Saved),
+    /// Run a script whose Return keeps its card open instead.
+    RunScript(scripts::Saved, String),
 }
 
 /// One presented row. Return, click and the completion all act on this, never
@@ -333,7 +345,8 @@ impl Row {
             Kind::Brew { installed: false, .. } => "Install",
             Kind::Brew { ref homepage, .. } => if homepage.is_empty() { "" } else { "Open Page" },
             Kind::Hint => "",
-            Kind::Action { .. } => "Run",
+            Kind::Card { .. } | Kind::Script { saved: scripts::Saved { keep: true, .. }, .. } => "Keep Open",
+            Kind::Script { .. } | Kind::Action { .. } => "Run",
         }
     }
 
@@ -342,6 +355,7 @@ impl Row {
             Kind::Value { note: Some(_), .. } => 94.0,
             Kind::Value { note: None, .. } => 72.0,
             Kind::Answer { height, .. } => *height,
+            Kind::Card { saved, .. } => cardview::height(&saved.card.as_deref().and_then(cards::get).unwrap_or_default()),
             _ => ROW_H,
         }
     }
@@ -400,6 +414,8 @@ pub struct State {
     shown_height: Cell<f64>,
     ask: RefCell<Option<AskRun>>,
     ask_timer: RefCell<Option<Retained<NSTimer>>>,
+    /// The saved scripts, read once per showing of the panel.
+    script_list: RefCell<Option<Vec<scripts::Saved>>>,
     /// Clipboard history is what the field filters, instead of apps.
     /// Set when a plugin's own shortcut opened the panel: the field then
     /// searches that plugin alone, with no keyword.
@@ -417,6 +433,7 @@ pub struct State {
     brew_job: RefCell<Option<brew::Job>>,
     brew_done: RefCell<Option<(bool, String, String)>>,
     brew_timer: RefCell<Option<Retained<NSTimer>>>,
+    card_timer: RefCell<Option<Retained<NSTimer>>>,
     /// System Settings panes and sections, once read; and the read in progress.
     sys_settings: RefCell<Option<Vec<launcher_core::settings::Setting>>>,
     sys_settings_rx: RefCell<Option<std::sync::mpsc::Receiver<Vec<launcher_core::settings::Setting>>>>,
@@ -492,7 +509,7 @@ define_class!(
             // A result card is its own highlight; it gets no selection fill.
             let card = matches!(
                 self.ivars().rows.borrow().get(row as usize).map(|r| &r.kind),
-                Some(Kind::Value { .. } | Kind::Answer { .. })
+                Some(Kind::Value { .. } | Kind::Answer { .. } | Kind::Card { .. })
             );
             view.ivars().card.set(card);
             Some(Retained::into_super(view))
@@ -532,6 +549,11 @@ define_class!(
         #[unsafe(method(brewTick:))]
         fn brew_tick(&self, _timer: Option<&AnyObject>) {
             self.poll_brew();
+        }
+
+        #[unsafe(method(cardTick:))]
+        fn card_tick(&self, _timer: Option<&AnyObject>) {
+            self.poll_cards();
         }
 
         #[unsafe(method(fileTick:))]
@@ -839,6 +861,7 @@ impl Controller {
             shown_height: Cell::new(0.0),
             ask: RefCell::new(None),
             ask_timer: RefCell::new(None),
+            script_list: RefCell::new(None),
             mode: Cell::new(None),
             clip_timer: RefCell::new(None),
             file_want: RefCell::new(None),
@@ -851,6 +874,7 @@ impl Controller {
             brew_job: RefCell::new(None),
             brew_done: RefCell::new(None),
             brew_timer: RefCell::new(None),
+            card_timer: RefCell::new(None),
             sys_settings: RefCell::new(None),
             sys_settings_rx: RefCell::new(None),
             thumbs: RefCell::new(HashMap::new()),
@@ -1099,12 +1123,20 @@ impl Controller {
 
     pub fn dismiss(&self) {
         self.cancel_ask();
+        let s = self.ivars();
+        // Scripts are saved in Settings; the next showing reads them again.
+        s.script_list.borrow_mut().take();
+        if let Some(timer) = s.card_timer.borrow_mut().take() {
+            timer.invalidate();
+        }
+        if s.rows.borrow().iter().any(|r| r.id == "notice:script") {
+            scripts::clear_last_failure();
+        }
         self.cancel_files();
         // How a brew job ended has been seen once it was on screen.
         if self.showing_brew() {
-            self.ivars().brew_done.borrow_mut().take();
+            s.brew_done.borrow_mut().take();
         }
-        let s = self.ivars();
         // The catalogue is only held while a brew search is open.
         s.brew_data.borrow_mut().take();
         // File results are for this showing only: files appear, move and go.
@@ -1277,6 +1309,18 @@ impl Controller {
         let items = self.scan_apps();
         *s.items.borrow_mut() = items;
         self.sync_optional_plugins();
+        if s.panel.isVisible() && s.actions.borrow().is_none() {
+            self.present_inner(false);
+        }
+    }
+
+    /// Clear the cached script list (called when Settings saves or deletes a script).
+    pub fn invalidate_scripts(&self) {
+        let s = self.ivars();
+        s.script_list.borrow_mut().take();
+        if s.panel.isVisible() && s.actions.borrow().is_none() {
+            self.present_inner(false);
+        }
     }
 
     /// The shortcut that opens straight into `mode`: none while its plugin is off.
@@ -1311,6 +1355,15 @@ impl Controller {
             s.brew_data.borrow_mut().take();
             s.brew_done.borrow_mut().take();
             brew::cancel_fetch();
+        }
+        if !s.plugins.borrow().on("scripts") {
+            crate::cardwindow::close_all();
+            if let Some(timer) = s.card_timer.borrow_mut().take() {
+                timer.invalidate();
+            }
+            s.script_list.borrow_mut().take();
+            cards::clear();
+            scripts::clear_last_failure();
         }
         if clips_on {
             let config = s.config.borrow();
@@ -1409,7 +1462,11 @@ impl Controller {
         } else {
             None
         };
-        let rows = if let Some(term) = brew_term {
+        let script = if mode.is_none() && s.plugins.borrow().on("scripts") { scripts::keyword(&query) } else { None };
+        let rows = if let Some(filter) = script {
+            self.cancel_files();
+            self.script_rows(filter)
+        } else if let Some(term) = brew_term {
             self.cancel_files();
             self.brew_rows(&term)
         } else if clips && (mode == Some(Mode::Clipboard) || (mode.is_none() && clipboard::keyword_filter(&query).is_some())) {
@@ -1428,7 +1485,7 @@ impl Controller {
             self.cancel_files();
             self.app_rows(&query)
         };
-        let rows = within_budget(rows);
+        let rows = within_budget(self.with_card(rows));
         let len = rows.len();
         *s.rows.borrow_mut() = rows;
         if let Some((previous, id)) = kept {
@@ -1475,7 +1532,28 @@ impl Controller {
                 };
                 (place, row)
             });
-            let mut placed: Vec<(u8, Row)> = apps.chain(self.setting_rows(query)).collect();
+            // A script whose alias starts with what was typed stands with
+            // the apps whose names do; one found by what it does, with the
+            // loose matches.
+            let scripts = if query.trim().chars().count() >= 2 && s.plugins.borrow().on("scripts") {
+                let typed = query.trim().to_lowercase();
+                self.saved_scripts()
+                    .into_iter()
+                    .filter_map(|saved| {
+                        let place = if scripts::alias_starts(&saved.alias, &typed) {
+                            2
+                        } else if scripts::described_by(&saved, &typed) {
+                            4
+                        } else {
+                            return None;
+                        };
+                        Some((place, script_row(saved, "")))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut placed: Vec<(u8, Row)> = apps.chain(self.setting_rows(query)).chain(scripts).collect();
             // Stable: apps keep their order, settings theirs.
             placed.sort_by_key(|(place, _)| *place);
             placed.into_iter().map(|(_, row)| row).collect()
@@ -1497,6 +1575,21 @@ impl Controller {
                     subtitle: Some(error.lines().next().unwrap_or("").to_string()),
                     kind: Kind::Notice { path: path.to_string_lossy().into_owned() },
                 });
+            }
+            if s.plugins.borrow().on("scripts") {
+                if let Some((alias, reason)) = scripts::last_failure() {
+                    let log = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Library/Logs/rusty-spotlight/launcher.log"));
+                    let kind = match log.filter(|p| p.exists()) {
+                        Some(path) => Kind::Notice { path: path.to_string_lossy().into_owned() },
+                        None => Kind::Hint,
+                    };
+                    rows.push(Row {
+                        id: "notice:script".into(),
+                        title: format!("Script “{alias}” could not run"),
+                        subtitle: Some(reason),
+                        kind,
+                    });
+                }
             }
         }
         // The special row leads unless an app is named exactly (FR-22).
@@ -1521,6 +1614,74 @@ impl Controller {
             }
         } else {
             self.cancel_files();
+        }
+        // A saved script's alias typed in full, alone or with words after
+        // it, is that script: it leads, and is not listed a second time.
+        if trimmed.chars().count() >= 2 && s.plugins.borrow().on("scripts") {
+            for saved in self.saved_scripts() {
+                if let Some(argument) = scripts::invocation(&saved.alias, trimmed) {
+                    let row = script_row(saved, argument);
+                    rows.retain(|other| other.id != row.id);
+                    rows.insert(0, row);
+                }
+            }
+        }
+        rows
+    }
+
+    // ------------------------------------------------------------ scripts
+
+    /// When a script with a card leads the list, its card goes under it.
+    /// The card is fetched now if it is not fresh, and the list is presented
+    /// again when it arrives; an old one shows meanwhile.
+    fn with_card(&self, mut rows: Vec<Row>) -> Vec<Row> {
+        let Some(Kind::Script { saved, .. }) = rows.first().map(|row| row.kind.clone()) else { return rows };
+        let Some(url) = saved.card.clone() else { return rows };
+        if cards::want(&url) {
+            let s = self.ivars();
+            if s.card_timer.borrow().is_none() {
+                let timer = unsafe { NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(0.15, self, sel!(cardTick:), None, true) };
+                *s.card_timer.borrow_mut() = Some(timer);
+            }
+        }
+        if cards::get(&url).is_some() {
+            rows.insert(1, Row { id: format!("card:{}", saved.alias), title: saved.alias.clone(), subtitle: None, kind: Kind::Card { saved } });
+        }
+        rows
+    }
+
+    fn poll_cards(&self) {
+        let s = self.ivars();
+        // A card's window may have taken the change in first.
+        thread_local!(static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+        let (_, waiting) = cards::poll();
+        let changed = SEEN.replace(cards::generation()) != cards::generation();
+        if !waiting {
+            if let Some(timer) = s.card_timer.borrow_mut().take() {
+                timer.invalidate();
+            }
+        }
+        if changed && s.panel.isVisible() && s.actions.borrow().is_none() {
+            self.present_inner(false);
+        }
+    }
+
+    fn saved_scripts(&self) -> Vec<scripts::Saved> {
+        self.ivars().script_list.borrow_mut().get_or_insert_with(scripts::list).clone()
+    }
+
+    /// `script …`: the saved scripts whose alias starts with what follows.
+    fn script_rows(&self, filter: &str) -> Vec<Row> {
+        let saved = self.saved_scripts();
+        let mut rows: Vec<Row> = saved.iter().filter(|s| filter.is_empty() || scripts::alias_starts(&s.alias, filter)).take(MAX_ROWS - 1).cloned().map(|saved| script_row(saved, "")).collect();
+        if rows.is_empty() {
+            let title = if saved.is_empty() { "No scripts yet" } else { "No script by that name" };
+            rows.push(Row {
+                id: "script:none".into(),
+                title: title.into(),
+                subtitle: Some("Write one in Settings › Plugins › Scripts".into()),
+                kind: Kind::Hint,
+            });
         }
         rows
     }
@@ -1877,6 +2038,9 @@ impl Controller {
             Kind::Setting { .. } => format!("Open {}", row.title),
             Kind::Brew { installed: false, .. } => format!("Install {}", row.title),
             Kind::Brew { .. } => "Open Home Page".to_string(),
+            Kind::Script { saved, .. } if saved.keep => "Keep Card Open".to_string(),
+            Kind::Script { saved, .. } => format!("Run {}", saved.alias),
+            Kind::Card { .. } => "Keep Card Open".to_string(),
             Kind::Hint | Kind::Action { .. } => return Vec::new(),
         };
         let mut list = vec![action(0, primary, Act::Primary, "return")];
@@ -1927,6 +2091,24 @@ impl Controller {
                 add(format!("Copy “{line}”"), Act::Copy(line), "doc.on.doc");
             }
             Kind::Setting { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
+            Kind::Script { saved, .. } | Kind::Card { saved, .. } => {
+                // Whichever of the two Return does not do.
+                match &row.kind {
+                    Kind::Script { argument, .. } if saved.keep => {
+                        let label = if argument.is_empty() {
+                            format!("Run {}", saved.alias)
+                        } else {
+                            format!("Run {} with “{argument}”", saved.alias)
+                        };
+                        add(label, Act::RunScript(saved.clone(), argument.clone()), "play");
+                    }
+                    Kind::Script { .. } if saved.card.is_some() => add("Keep Card Open".into(), Act::KeepCard(saved.clone()), "macwindow.on.rectangle"),
+                    _ => {}
+                }
+                add("Edit in Settings".into(), Act::EditScript(saved.alias.clone()), "pencil");
+                add("Show in Finder".into(), Act::Reveal(saved.path.to_string_lossy().into_owned()), "folder");
+                add(format!("Delete {}", saved.alias), Act::DeleteScript(saved.clone()), "trash");
+            }
             Kind::File { path, .. } => {
                 add("Show in Finder".into(), Act::Reveal(path.clone()), "folder");
                 add("Copy Path".into(), Act::Copy(path.clone()), "doc.on.doc");
@@ -1996,6 +2178,33 @@ impl Controller {
                 clipboard::clear_unpinned();
                 self.present_inner(false);
             }
+            Act::RunScript(saved, argument) => {
+                self.dismiss();
+                scripts::run(saved, argument, event_log);
+            }
+            Act::KeepCard(saved) => {
+                self.dismiss();
+                if let Some(named) = saved.card.as_deref() {
+                    crate::cardwindow::open(&saved.alias, named, self.mtm());
+                }
+            }
+            Act::EditScript(alias) => {
+                self.dismiss();
+                crate::settings::reveal_script(self, alias);
+            }
+            Act::DeleteScript(saved) => {
+                scripts::delete(saved);
+                if let Some(named) = saved.card.as_deref() {
+                    if !scripts::list().iter().any(|other| other.card.as_deref() == Some(named)) {
+                        crate::cardwindow::close(named);
+                        cards::invalidate(named);
+                    }
+                }
+                event_log(&format!("script {}: deleted", saved.alias));
+                s.script_list.borrow_mut().take();
+                self.leave_actions();
+                self.present();
+            }
         }
     }
 
@@ -2015,7 +2224,12 @@ impl Controller {
         if len == 0 {
             return;
         }
-        let next = (s.selected.get() as isize + delta).clamp(0, len as isize - 1) as usize;
+        let mut next = (s.selected.get() as isize + delta).clamp(0, len as isize - 1) as usize;
+        // A card is part of the row above it: the selection steps over it.
+        if matches!(s.rows.borrow()[next].kind, Kind::Card { .. }) {
+            let past = next as isize + delta.signum();
+            next = if (0..len as isize).contains(&past) { past as usize } else { s.selected.get() };
+        }
         if next != s.selected.get() {
             s.selected.set(next);
             self.reload();
@@ -2035,6 +2249,9 @@ impl Controller {
                 Kind::Link { .. } => format!(" — {}", row.title),
                 Kind::Ask { pending: false, .. } => format!(" — {}", row.title),
                 Kind::Ask { .. } | Kind::Answer { .. } | Kind::Notice { .. } | Kind::Action { .. } | Kind::Hint => String::new(),
+                Kind::Script { saved, .. } if saved.keep => " — Keep Card Open".to_string(),
+                Kind::Card { .. } => " — Keep Card Open".to_string(),
+                Kind::Script { .. } => " — Run Script".to_string(),
                 Kind::Clip { .. } | Kind::File { .. } => format!(" — {}", row.action()),
                 Kind::Setting { .. } => format!(" — {}", row.action()),
                 Kind::Brew { .. } if row.action().is_empty() => String::new(),
@@ -2100,7 +2317,7 @@ impl Controller {
                 Kind::Value { .. } if row.id == "units" => Subject::Units,
                 Kind::Value { .. } => Subject::Calc,
                 Kind::Link { .. } => Subject::Link,
-                Kind::Ask { .. } | Kind::Answer { .. } => Subject::Ask,
+                Kind::Ask { .. } | Kind::Answer { .. } | Kind::Script { .. } | Kind::Card { .. } => Subject::Ask,
                 Kind::Notice { .. } => Subject::Notice,
                 Kind::Clip { .. } => Subject::Clip,
                 Kind::File { .. } => Subject::File,
@@ -2180,6 +2397,20 @@ impl Controller {
                 self.run_action(act);
                 return;
             }
+            Kind::Card { saved, .. } | Kind::Script { saved: saved @ scripts::Saved { keep: true, .. }, .. } => {
+                // The card stays, in a window of its own that keeps up to date.
+                self.dismiss();
+                if let Some(named) = saved.card.as_deref() {
+                    crate::cardwindow::open(&saved.alias, named, self.mtm());
+                }
+                return;
+            }
+            Kind::Script { saved, argument } => {
+                // Hide first; the script may bring another app forward.
+                self.dismiss();
+                scripts::run(saved, argument, event_log);
+                return;
+            }
             Kind::Ask { pending: true, .. } => return, // already asked; a second Return does nothing
             Kind::Ask { tool, question, .. } => {
                 self.start_ask(tool, question);
@@ -2256,6 +2487,23 @@ impl Controller {
         icon
     }
 
+    /// A script's own icon: the picture in a picture file, or what Finder
+    /// shows for anything else (an app's icon).
+    fn picture(&self, path: &str) -> Retained<NSImage> {
+        if let Some(icon) = self.ivars().icons.borrow().get(path) {
+            return icon.clone();
+        }
+        let lower = path.to_lowercase();
+        let is_picture = ["png", "jpg", "jpeg", "icns", "tiff", "gif", "heic", "pdf", "svg"].iter().any(|e| lower.ends_with(&format!(".{e}")));
+        match is_picture.then(|| NSImage::initWithContentsOfFile(NSImage::alloc(), &ns(path))).flatten() {
+            Some(image) => {
+                self.ivars().icons.borrow_mut().insert(path.to_string(), image.clone());
+                image
+            }
+            None => self.icon(path),
+        }
+    }
+
     /// A System Settings pane's own icon, or System Settings' when it has none.
     fn pane_icon(&self, type_id: &str) -> Retained<NSImage> {
         if type_id.is_empty() {
@@ -2296,6 +2544,13 @@ impl Controller {
             Kind::File { path, .. } => picture(self.icon(path)),
             Kind::Setting { icon, .. } => picture(self.pane_icon(icon)),
             Kind::Clip { icon_path: Some(path), .. } => picture(self.icon(path)),
+            Kind::Script { saved, .. } if saved.icon.is_some() => match scripts::icon_named(saved.icon.as_deref().unwrap_or_default()) {
+                scripts::Icon::File(path) => picture(self.picture(&path.to_string_lossy())),
+                scripts::Icon::Symbol(name) => {
+                    let known = NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(&name), None).is_some();
+                    self.symbol_view(if known { &name } else { "applescript" })
+                }
+            },
             Kind::Clip { image: true, id, .. } => {
                 if let Some(image) = self.thumb(id) {
                     picture(image)
@@ -2307,6 +2562,8 @@ impl Controller {
                 let symbol = match kind {
                     Kind::Action { symbol, .. } => symbol,
                     Kind::Ask { .. } => "sparkles",
+                    Kind::Script { .. } | Kind::Card { .. } => "applescript",
+                    Kind::Hint if row.id == "script:none" => "applescript",
                     Kind::Notice { .. } => "exclamationmark.triangle",
                     Kind::Clip { .. } => "doc.on.clipboard",
                     Kind::Brew { installed: true, .. } => "checkmark.circle.fill",
@@ -2570,6 +2827,10 @@ impl Controller {
         if let Kind::Answer { tool, text, truncated, .. } = &row.kind {
             return self.answer_card(row, tool, text, *truncated);
         }
+        if let Kind::Card { saved, .. } = &row.kind {
+            let card = saved.card.as_deref().and_then(cards::get).unwrap_or_default();
+            return cardview::build(&card, PANEL_W, self.mtm());
+        }
         let mtm = self.mtm();
         let cell = NSView::initWithFrame(
             NSView::alloc(mtm),
@@ -2705,6 +2966,19 @@ fn file_row(hit: &files::Hit) -> Row {
 }
 
 /// Keep the list inside the fixed window.
+/// A saved script as a row: its alias, and under it what it does, or what
+/// it is about to be run with.
+fn script_row(saved: scripts::Saved, argument: &str) -> Row {
+    let does = if saved.description.is_empty() { "Script" } else { saved.description.as_str() };
+    let subtitle = if argument.is_empty() { does.to_string() } else { format!("With “{argument}” · {does}") };
+    Row {
+        id: format!("script:{}", saved.alias),
+        title: saved.alias.clone(),
+        subtitle: Some(subtitle),
+        kind: Kind::Script { saved, argument: argument.to_string() },
+    }
+}
+
 fn within_budget(mut rows: Vec<Row>) -> Vec<Row> {
     let budget = ROW_H * MAX_ROWS as f64;
     let mut height = 0.0;

@@ -84,7 +84,7 @@ Open Settings from the menu bar icon, by typing `settings` in the launcher, or b
 
 ## Plugins
 
-Every feature is a plugin. Settings › Plugins lists them down the left; each has its own page with its switch and its settings (aliases under Apps, keywords under Websites, the default currency under Currency, and so on). The plugins: Apps, Ask, Websites, Calculator, Currency, Units and World time start on; Files, Clipboard and Homebrew start off. A plugin that is off does no work at all. With Currency off, for example, no exchange rate is ever fetched or read from disk, and `100 usd` shows nothing.
+Every feature is a plugin. Settings › Plugins lists them down the left; each has its own page with its switch and its settings (aliases under Apps, keywords under Websites, the default currency under Currency, and so on). The plugins: Apps, Ask, Websites, Calculator, Currency, Units and World time start on; Files, Clipboard, Homebrew and Scripts start off. A plugin that is off does no work at all. With Currency off, for example, no exchange rate is ever fetched or read from disk, and `100 usd` shows nothing.
 
 The same switch in the configuration file:
 
@@ -115,6 +115,24 @@ Off until you switch it on. `brew ripgrep` searches every Homebrew formula and c
 - The catalogue (about 50 MB from formulae.brew.sh) is fetched once a week, only when you use a brew search, by a helper process that boils it down to a 1.6 MB index and exits. The launcher's own memory does not grow.
 - An install that needs your password (some casks) fails rather than hanging; copy the command and run it in Terminal.
 - `rusty-spotlight --brew git` prints how packages rank for a query.
+
+### Scripts
+
+Off until you switch it on. An AppleScript saved under an alias runs when you type the alias: `quitall`, Return. Anything typed after the alias goes to the script as item 1 of `argv`, so `quitapp chrome` can hand "chrome" to a script that starts with `on run argv`. `script` lists the saved ones; Command-K on one offers Edit in Settings, Show in Finder and Delete (moving it to Trash). Each is listed by its alias with a line under it saying what it does: the script's opening comment (`-- Opens the mail digest`), which the assistant writes for you. A second comment gives it its own icon: `-- icon: Google Chrome` uses that app's icon, `-- icon: creditcard` an SF Symbol, and `-- icon: ~/Pictures/digest.png` a picture. A script can also show a card under its row when it leads the list: `-- card: https://example.com/summary.json` names an address, and the launcher fetches it (at most once a minute, without running the script) and draws what it returns. `-- card: disk.sh` names a card program instead, for figures no address serves: a file in `~/.config/rusty-spotlight/cards` that prints the same JSON. The launcher runs it by itself when the row is shown, at most once a minute, and stops it after 10 seconds, so it should only read and be quick. Ask the assistant for a card and it writes the program too, ready to inspect or edit on its own tab before you save. Click a card, or choose Keep Card Open from Command-K on its script, and it stays in a small window that floats over other apps and refreshes while visible (every 5 seconds for a local card program, every 30 seconds for a web address) until you close it or switch Scripts off. A script that is mostly its card can add `-- return: card`: Return then keeps the card open, and running the script moves to Command-K. The JSON may hold `title`, `note`, `text` and `updated` (strings), up to three `stats` (each `label`, `value`, `note`, and `tone` of `up` or `down`), and a `chart` with `prefix`, `points`, `labels`, a `band` of `low` and `high`, and `series` (each `name`, `values`, and `style` of `main`, `faint`, `dashed` or `dotted`). Typing the start of an alias lists it among the apps, and words from that line find it too.
+
+Scripts are written in Settings › Plugins › Scripts, with the assistant you already use for Ask (its default tool). The page opens on the list of your scripts; click one to open it, or New Script. The editor is a Markdown conversation on the left and the script (plus a tab for its card program, if it has one) on the right. Type in the message box and press Return or the arrow in it (Shift-Return starts a new line; the box grows as you type; click the stop button to cancel while waiting):
+
+- Say what the script should do, and it appears on the right.
+- After that, each message changes it: a fix is made to the same script, and a different request replaces it. You can also edit the script or its card program by hand.
+- Ask for a review ("review it") and the assistant answers in the conversation: what the script does step by step, which apps it controls, anything that deletes, sends or runs shell commands, and whether to change it first.
+
+Give it an alias above the script (2–32 characters) and press **Save**: it is kept as `~/.config/rusty-spotlight/scripts/<alias>.applescript` and the page goes back to the list. A space in the alias becomes a hyphen. Saving an open script under another alias renames it (warning before overwriting another script); Delete moves it to Trash; All Scripts goes back (asking a second click if you have unsaved changes).
+
+- Nothing an assistant writes is run as it arrives. A script runs only after you saved it, and only when you press Return on its alias.
+- A script is compiled with `osacompile`, without being run, when it is written and again before it is saved; POSIX shell card programs are syntax-checked (`sh -n` / `zsh -f -n`) before saving too.
+- The conversation says if the script or its card program runs shell commands, asks for your password, deletes things, or presses keys.
+- The first time a script controls an app, macOS asks whether Rusty Spotlight may. Scripts that press keys or click also need Accessibility.
+- If a script fails at runtime, the next time the panel opens it shows why (and Return opens `~/Library/Logs/rusty-spotlight/launcher.log`).
 
 ### A shortcut of its own
 

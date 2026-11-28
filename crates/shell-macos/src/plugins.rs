@@ -166,6 +166,15 @@ static ALL: &[Entry] = &[
         },
         make: None,
     },
+    Entry {
+        meta: Meta {
+            id: "scripts",
+            name: "Scripts",
+            blurb: "AppleScripts under an alias: typing the alias runs one. Write them below in a conversation with your assistant. Nothing runs until you save it.",
+            default_on: false,
+        },
+        make: None,
+    },
 ];
 
 /// Every plugin's description, in order, for Settings.
@@ -601,7 +610,7 @@ mod tests {
         let c = Config::default();
         // What existed before plugins stays on; what records or searches starts off.
         let off: Vec<&str> = all().filter(|m| !is_on(&c, m.id)).map(|m| m.id).collect();
-        assert_eq!(off, ["files", "clipboard", "brew"]);
+        assert_eq!(off, ["files", "clipboard", "brew", "scripts"]);
         assert!(is_on(&config("[plugins.files]\nenabled = true\n"), "files"));
         assert!(!is_on(&c, "no-such-plugin"));
         assert!(!is_on(&config("[plugins.time]\nenabled = false\n"), "time"));

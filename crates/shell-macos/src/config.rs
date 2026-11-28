@@ -165,7 +165,7 @@ grok = ["grok", "-p", "{question}", "--no-subagents"]
 # that is off does no work at all: no network, no background activity.
 # The features: apps, ask, websites, calculator, currency, units, time,
 # settings (System Settings panes and sections), and
-# three that start off: files, clipboard and brew.
+# four that start off: files, clipboard, brew and scripts.
 # [plugins.currency]
 # enabled = false
 
@@ -197,6 +197,15 @@ grok = ["grok", "-p", "{question}", "--no-subagents"]
 # hotkey = ""
 # keep_days = 30
 # ignore_apps = ["com.apple.Passwords", "com.apple.keychainaccess"]
+
+# Scripts: AppleScripts kept under an alias; typing the alias runs one, and
+# "script" lists them. They are written in Settings > Plugins > Scripts, in a
+# conversation with the default assistant under [ask]: say what the script
+# should do, ask for changes, ask for a review. They are files in
+# ~/.config/rusty-spotlight/scripts, one per alias. Words typed after an alias
+# reach the script as item 1 of argv ("on run argv").
+# [plugins.scripts]
+# enabled = true
 "##;
 
 pub fn path() -> Option<PathBuf> {
