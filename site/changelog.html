@@ -35,16 +35,17 @@
   </div>
 
   <main>
-    <section class="day" id="next">
-      <p class="date">Not released yet</p>
-      <h2>Scripts, written for you</h2>
-      <p class="lead">Describe what you want done and your assistant writes the AppleScript. Save it under an alias and that word runs it.</p>
+    <section class="day" id="v0-2-0">
+      <p class="date">28 November 2026 · Version 0.2.0</p>
+      <h2>Scripts written for you, and quit from the launcher</h2>
+      <p class="lead">Describe what you want done and your assistant writes the AppleScript. Save it under an alias and that word runs it. And <code>quit</code> closes one open app, or all of them.</p>
       <div class="tile list">
         <article class="entry">
           <span class="kind">New</span>
           <div>
             <h3>Quit apps</h3>
-            <p><code>quit</code> lists the apps that are open, a row each, and Quit All Apps. <code>quit chrome</code> picks one, <code>quit all</code> takes them all, and <code>force quit</code> works the same for apps that won't close. Finder stays.</p>
+            <p><code>quit</code> lists the apps that are open, a row each, and Quit All Apps. <code>quit chrome</code> picks one, <code>quit all</code> takes them all, and <code>force quit</code> works the same for apps that won't close; anything unsaved in them is lost. Finder stays.</p>
+            <p>Command-K on a Quit row offers Force Quit for that app. It's part of Apps, so there is nothing to switch on and no permission to grant.</p>
           </div>
         </article>
 
@@ -52,12 +53,21 @@
           <span class="kind">New</span>
           <div>
             <h3>Scripts <span class="state">Off by default</span></h3>
-            <p>Settings › Plugins › Scripts is a conversation beside the script. Say what it should do and Claude, Codex or Grok, already on your Mac, writes it; your next message fixes it or replaces it, and "review it" has the assistant say what the script does and what could go wrong.</p>
-            <p>Give it an alias such as <code>quitall</code> and save it; typing <code>quitall</code> in the launcher runs it. The script is checked without being run, and nothing runs before you save it.</p>
+            <p>Settings › Plugins › Scripts is a conversation beside the script. Say what it should do and Claude, Codex or Grok, already on your Mac, writes it; your next message fixes it or replaces it, and "review it" has the assistant say what the script does and what could go wrong. Replies are laid out as written: headings, lists, code. The stop button cancels one you're waiting for.</p>
+            <p>Give it an alias of 2 to 32 characters, such as <code>quitall</code>, and save it; typing <code>quitall</code> in the launcher runs it. Whatever you type after the alias is handed to the script, so <code>quitapp chrome</code> can pass "chrome". The script is checked without being run, and nothing runs before you save it. Saving warns you if the alias takes a word the launcher already uses, such as <code>file</code> or <code>clip</code>, and the conversation says when a script runs shell commands, deletes things, asks for your password or presses keys.</p>
+            <p><code>script</code> lists the saved ones. The start of an alias, or a word from its description, finds it among the apps. Command-K on one offers Edit in Settings, Show in Finder and Delete, which moves it to the Trash.</p>
             <p>Each script is listed with a line saying what it does, and can have its own icon: a comment such as <code>-- icon: Google Chrome</code> borrows that app's, or names an SF Symbol or a picture.</p>
-            <p>A script can show a card under its row: <code>-- card:</code> and a web address that returns a headline, a few figures and a line chart as JSON. The launcher fetches and draws it while the script waits for Return.</p>
-            <p>The card can also come from a card program: a small file on your Mac that prints the same JSON, for figures no address serves. The assistant writes it with the script, and you can read or edit it on its own tab before you save.</p>
-            <p>Click a card and it stays open in a small floating window, refreshing while visible (every 5 seconds for a local card program, 30 seconds for a web address) until you close it or switch Scripts off. Add <code>-- return: card</code> and Return does the same.</p>
+            <p>The first time a script controls an app, macOS asks whether Rusty Spotlight may. If a script fails, the panel says why the next time it opens, and points to System Settings › Privacy › Automation when permission is what's missing.</p>
+          </div>
+        </article>
+
+        <article class="entry">
+          <span class="kind">New</span>
+          <div>
+            <h3>Cards for scripts</h3>
+            <p>A script can show a card under its row: <code>-- card:</code> and a web address that returns a headline, up to three figures and a line chart as JSON. The launcher fetches and draws it while the script waits for Return.</p>
+            <p>The card can also come from a card program: a small file on your Mac that prints the same JSON, for figures no address serves. The assistant writes it with the script, and you can read or edit it on its own tab before you save. It is stopped after 10 seconds, and a shell program is syntax-checked before saving.</p>
+            <p>Click a card, or choose Keep Card Open from Command-K, and it stays open in a floating window, refreshing while visible (every 5 seconds for a local card program, 30 seconds for a web address) until you close it or switch Scripts off. Add <code>-- return: card</code> and Return does the same. The window resizes down to 240 points wide, and its title says offline after three refreshes in a row fail.</p>
           </div>
         </article>
       </div>

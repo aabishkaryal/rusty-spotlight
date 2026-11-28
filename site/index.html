@@ -25,7 +25,7 @@
   <main>
     <section class="hero">
       <!-- Keep this line on the newest thing in the changelog. -->
-      <p class="eyebrow"><a class="more" href="changelog.html">New in 0.1.1 · Native blur on older Macs</a></p>
+      <p class="eyebrow"><a class="more" href="changelog.html">New in 0.2.0 · Scripts written for you, and quit from the launcher</a></p>
       <h1>Two keys. A few letters. Done.</h1>
       <p class="lead">Rusty Spotlight is a keyboard launcher written in Rust. It uses native blur on Sonoma and Sequoia and Liquid Glass on Tahoe and later.</p>
       <div class="actions">
@@ -84,6 +84,7 @@
       </header>
       <div class="tile list">
         <div class="phrase"><span class="who">Apps</span><span class="say"><button class="try">saf</button><button class="try">term</button></span><span class="means">Opens the app, or <b>switches to it</b> if it's already open. It learns which result you pick.</span></div>
+        <div class="phrase"><span class="who">Quit apps</span><span class="say"><span class="typed">quit chrome</span><span class="typed">quit all</span></span><span class="means">Lists the apps that are open, a row each, then Quit All Apps. <b>force quit</b> for the ones that won't close. Finder stays.</span></div>
         <div class="phrase"><span class="who">Calculator</span><span class="say"><button class="try">15% of 2400</button><button class="try">2400 + 18%</button></span><span class="means"><b>360</b> and <b>2,832</b>. Return copies the answer.</span></div>
         <div class="phrase"><span class="who">Currency</span><span class="say"><button class="try">100 usd to inr</button><span class="typed">$100</span></span><span class="means">Live rates, kept on disk so it still answers offline.</span></div>
         <div class="phrase"><span class="who">Units</span><span class="say"><button class="try">5 km to mi</button><button class="try">100 f to c</button></span><span class="means"><b>3.107 mi</b> and <b>37.78 °C</b>. Length, weight, temperature and the rest.</span></div>
@@ -94,6 +95,7 @@
         <div class="phrase"><span class="who">Homebrew <i>Off until you turn it on</i></span><span class="say"><button class="try">brew ripgrep</button></span><span class="means">Every formula and cask, best match first, then most installed. Return installs it.</span></div>
         <div class="phrase"><span class="who">Clipboard <i>Off until you turn it on</i></span><span class="say"><span class="typed">clip</span></span><span class="means">What you copied lately: text, images, files. Anything a password manager marks secret is never kept.</span></div>
         <div class="phrase"><span class="who">Files <i>Off until you turn it on</i></span><span class="say"><span class="typed">file invoice</span></span><span class="means">File and folder names, from the index macOS already keeps.</span></div>
+        <div class="phrase"><span class="who">Scripts <i>Off until you turn it on</i></span><span class="say"><span class="typed">quitall</span></span><span class="means">An AppleScript under a word of your own. Say what it should do in Settings and your assistant writes it; nothing runs before you save it.</span></div>
         <div class="phrase"><span class="who">Any result</span><span class="say"><kbd>⌘</kbd><kbd>K</kbd></span><span class="means">Its other actions: Show in Finder, Copy Path, Quit, Copy Link.</span></div>
       </div>
       <p class="footnote after">Phrases in orange type themselves into the launcher above.</p>
@@ -103,7 +105,7 @@
       <header>
         <p class="eyebrow">Plugins</p>
         <h2>Everything has a switch. Off means off.</h2>
-        <p class="lead">Turn a feature off and it does no work: no timer, no network request, no memory held. Three start off, because they watch or index something and that's your call.</p>
+        <p class="lead">Turn a feature off and it does no work: no timer, no network request, no memory held. Four start off, because they watch, index or run something and that's your call.</p>
       </header>
       <div class="tiles plugins">
         <div class="tile on">
@@ -125,6 +127,7 @@
             <li>Clipboard history <span class="switch"></span></li>
             <li>File search <span class="switch"></span></li>
             <li>Homebrew <span class="switch"></span></li>
+            <li>Scripts <span class="switch"></span></li>
           </ul>
         </div>
       </div>
@@ -161,7 +164,7 @@
       <header>
         <p class="eyebrow">Install</p>
         <h2>Install with Homebrew.</h2>
-        <p class="lead">Version 0.1.1 targets macOS 14 and later on Apple silicon and Intel. Runtime testing on Sonoma is pending. Use the project’s tap for your first install.</p>
+        <p class="lead">Version 0.2.0 targets macOS 14 and later on Apple silicon and Intel. Runtime testing on Sonoma is pending. Use the project’s tap for your first install.</p>
       </header>
       <pre class="shell"><button class="copy" data-copy="install-code">Copy</button><code id="install-code">brew install --cask blackkspydo/tap/rusty-spotlight
 open -a "Rusty Spotlight"</code></pre>
