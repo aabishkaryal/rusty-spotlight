@@ -280,7 +280,7 @@ enum Kind {
     /// The tool's answer: Return copies it.
     Answer { tool: String, text: String, height: f64, truncated: bool },
     /// The card under a script's row (see `cards`). Return on it runs the script.
-    Card { saved: scripts::Saved, argument: String },
+    Card { saved: scripts::Saved },
     /// A clipboard item. Return puts it back on the clipboard.
     Clip { id: String, pinned: bool, image: bool, icon_path: Option<String> },
     /// A file or folder from Spotlight. Return opens it.
@@ -315,6 +315,8 @@ enum Act {
     OpenUrl(String),
     Brew { verb: brew::Verb, token: String, title: String, cask: bool },
     DeleteScript(scripts::Saved),
+    /// Open the script's card in a window of its own, kept up to date.
+    KeepCard(scripts::Saved),
 }
 
 /// One presented row. Return, click and the completion all act on this, never
@@ -339,7 +341,8 @@ impl Row {
             Kind::Brew { installed: false, .. } => "Install",
             Kind::Brew { ref homepage, .. } => if homepage.is_empty() { "" } else { "Open Page" },
             Kind::Hint => "",
-            Kind::Script { .. } | Kind::Card { .. } | Kind::Action { .. } => "Run",
+            Kind::Card { .. } => "Keep Open",
+            Kind::Script { .. } | Kind::Action { .. } => "Run",
         }
     }
 
@@ -1586,7 +1589,7 @@ impl Controller {
     /// The card is fetched now if it is not fresh, and the list is presented
     /// again when it arrives; an old one shows meanwhile.
     fn with_card(&self, mut rows: Vec<Row>) -> Vec<Row> {
-        let Some(Kind::Script { saved, argument }) = rows.first().map(|row| row.kind.clone()) else { return rows };
+        let Some(Kind::Script { saved, .. }) = rows.first().map(|row| row.kind.clone()) else { return rows };
         let Some(url) = saved.card.clone() else { return rows };
         if cards::want(&url) {
             let s = self.ivars();
@@ -1596,14 +1599,17 @@ impl Controller {
             }
         }
         if cards::get(&url).is_some() {
-            rows.insert(1, Row { id: format!("card:{}", saved.alias), title: saved.alias.clone(), subtitle: None, kind: Kind::Card { saved, argument } });
+            rows.insert(1, Row { id: format!("card:{}", saved.alias), title: saved.alias.clone(), subtitle: None, kind: Kind::Card { saved } });
         }
         rows
     }
 
     fn poll_cards(&self) {
         let s = self.ivars();
-        let (changed, waiting) = cards::poll();
+        // A card's window may have taken the change in first.
+        thread_local!(static SEEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) });
+        let (_, waiting) = cards::poll();
+        let changed = SEEN.replace(cards::generation()) != cards::generation();
         if !waiting {
             if let Some(timer) = s.card_timer.borrow_mut().take() {
                 timer.invalidate();
@@ -1986,7 +1992,8 @@ impl Controller {
             Kind::Setting { .. } => format!("Open {}", row.title),
             Kind::Brew { installed: false, .. } => format!("Install {}", row.title),
             Kind::Brew { .. } => "Open Home Page".to_string(),
-            Kind::Script { saved, .. } | Kind::Card { saved, .. } => format!("Run {}", saved.alias),
+            Kind::Script { saved, .. } => format!("Run {}", saved.alias),
+            Kind::Card { .. } => "Keep Card Open".to_string(),
             Kind::Hint | Kind::Action { .. } => return Vec::new(),
         };
         let mut list = vec![action(0, primary, Act::Primary, "return")];
@@ -2038,6 +2045,9 @@ impl Controller {
             }
             Kind::Setting { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
             Kind::Script { saved, .. } | Kind::Card { saved, .. } => {
+                if matches!(row.kind, Kind::Script { .. }) && saved.card.is_some() {
+                    add("Keep Card Open".into(), Act::KeepCard(saved.clone()), "macwindow.on.rectangle");
+                }
                 add("Show in Finder".into(), Act::Reveal(saved.path.to_string_lossy().into_owned()), "folder");
                 add(format!("Delete {}", saved.alias), Act::DeleteScript(saved.clone()), "trash");
             }
@@ -2109,6 +2119,12 @@ impl Controller {
             Act::ClearClips => {
                 clipboard::clear_unpinned();
                 self.present_inner(false);
+            }
+            Act::KeepCard(saved) => {
+                self.dismiss();
+                if let Some(named) = saved.card.as_deref() {
+                    crate::cardwindow::open(&saved.alias, named, self.mtm());
+                }
             }
             Act::DeleteScript(saved) => {
                 scripts::delete(saved);
@@ -2307,7 +2323,15 @@ impl Controller {
                 self.run_action(act);
                 return;
             }
-            Kind::Script { saved, argument } | Kind::Card { saved, argument } => {
+            Kind::Card { saved, .. } => {
+                // The card stays, in a window of its own that keeps up to date.
+                self.dismiss();
+                if let Some(named) = saved.card.as_deref() {
+                    crate::cardwindow::open(&saved.alias, named, self.mtm());
+                }
+                return;
+            }
+            Kind::Script { saved, argument } => {
                 // Hide first; the script may bring another app forward.
                 self.dismiss();
                 scripts::run(saved, argument, event_log);

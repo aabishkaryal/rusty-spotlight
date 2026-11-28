@@ -245,6 +245,14 @@ struct Entry {
 
 thread_local! {
     static CARDS: RefCell<HashMap<String, Entry>> = RefCell::new(HashMap::new());
+    /// Goes up whenever a card changes: see `generation`.
+    static GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// A number that goes up whenever any card changes, for whoever shows cards
+/// to tell that it should look again, whichever of them took the change in.
+pub fn generation() -> u64 {
+    GENERATION.get()
 }
 
 /// The card last had from what a `-- card:` line names, if any.
@@ -256,10 +264,15 @@ pub fn get(named: &str) -> Option<Rc<Card>> {
 /// in the background unless that was done within the last minute. True
 /// while one is out, so the caller polls.
 pub fn want(named: &str) -> bool {
+    want_within(named, FRESH)
+}
+
+/// `want`, for a card that may be no older than `fresh`.
+pub fn want_within(named: &str, fresh: Duration) -> bool {
     let Some(source) = source(named) else { return false };
     CARDS.with_borrow_mut(|cards| {
         let entry = cards.entry(named.to_string()).or_default();
-        if entry.waiting.is_none() && entry.asked.is_none_or(|at| at.elapsed() > FRESH) {
+        if entry.waiting.is_none() && entry.asked.is_none_or(|at| at.elapsed() > fresh) {
             let (send, receive) = channel();
             std::thread::spawn(move || {
                 let card = match &source {
@@ -342,6 +355,9 @@ pub fn poll() -> (bool, bool) {
                 Err(TryRecvError::Empty) => waiting = true,
                 Err(TryRecvError::Disconnected) => entry.waiting = None,
             }
+        }
+        if changed {
+            GENERATION.set(GENERATION.get() + 1);
         }
         (changed, waiting)
     })

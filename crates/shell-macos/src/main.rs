@@ -13,6 +13,7 @@ mod ask;
 mod brew;
 mod cards;
 mod cardview;
+mod cardwindow;
 mod clipboard;
 mod config;
 mod files;
