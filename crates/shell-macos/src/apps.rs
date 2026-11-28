@@ -63,3 +63,43 @@ pub fn scan(aliases: &std::collections::BTreeMap<String, String>) -> Vec<Item> {
     items.sort_by(|a, b| a.title.cmp(&b.title));
     items
 }
+
+/// `quit …` or `force quit …`: whether to force, and what follows, lower-cased,
+/// to pick the apps by (`all` for every app). Part of the Apps plugin.
+pub fn quit_query(query: &str) -> Option<(bool, String)> {
+    let text = query.trim().to_lowercase();
+    let mut words = text.split_whitespace();
+    let force = match words.next()? {
+        "quit" => false,
+        "force" if words.next() == Some("quit") => true,
+        _ => return None,
+    };
+    Some((force, words.collect::<Vec<_>>().join(" ")))
+}
+
+/// Whether an app called `name` is one `filter` asks for: every word typed
+/// starts a word of the name, or is found inside it.
+pub fn quit_matches(name: &str, filter: &str) -> bool {
+    let name = name.to_lowercase();
+    filter.split_whitespace().all(|word| name.contains(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quit_queries() {
+        assert_eq!(quit_query("quit"), Some((false, String::new())));
+        assert_eq!(quit_query(" Quit  Chrome "), Some((false, "chrome".into())));
+        assert_eq!(quit_query("force quit t3 code"), Some((true, "t3 code".into())));
+        assert_eq!(quit_query("force quit all"), Some((true, "all".into())));
+        assert_eq!(quit_query("force"), None);
+        assert_eq!(quit_query("quite"), None);
+        assert_eq!(quit_query("quicktime"), None);
+        assert!(quit_matches("Google Chrome", "chrome"));
+        assert!(quit_matches("T3 Code (Beta)", "t3 code"));
+        assert!(!quit_matches("Safari", "chrome"));
+        assert!(quit_matches("Safari", ""));
+    }
+}

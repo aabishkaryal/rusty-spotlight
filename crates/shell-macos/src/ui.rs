@@ -293,6 +293,8 @@ enum Kind {
     /// A saved script. Return runs it, with `argument` (what was typed
     /// after its alias) if there is one.
     Script { saved: scripts::Saved, argument: String },
+    /// An open app to quit, or every open app (`path` is `None`).
+    Quit { path: Option<String>, force: bool },
     /// A line of explanation. Return does nothing.
     Hint,
     /// One of the selected row's actions, listed by Command-K (FR-40).
@@ -347,6 +349,8 @@ impl Row {
             Kind::Hint => "",
             Kind::Card { .. } | Kind::Script { saved: scripts::Saved { keep: true, .. }, .. } => "Keep Open",
             Kind::Script { .. } | Kind::Action { .. } => "Run",
+            Kind::Quit { force: true, .. } => "Force Quit",
+            Kind::Quit { .. } => "Quit",
         }
     }
 
@@ -1463,7 +1467,11 @@ impl Controller {
             None
         };
         let script = if mode.is_none() && s.plugins.borrow().on("scripts") { scripts::keyword(&query) } else { None };
-        let rows = if let Some(filter) = script {
+        let quit = if mode.is_none() && s.plugins.borrow().on("apps") { apps::quit_query(&query) } else { None };
+        let rows = if let Some((force, filter)) = quit {
+            self.cancel_files();
+            quit_rows(force, &filter)
+        } else if let Some(filter) = script {
             self.cancel_files();
             self.script_rows(filter)
         } else if let Some(term) = brew_term {
@@ -2041,6 +2049,7 @@ impl Controller {
             Kind::Script { saved, .. } if saved.keep => "Keep Card Open".to_string(),
             Kind::Script { saved, .. } => format!("Run {}", saved.alias),
             Kind::Card { .. } => "Keep Card Open".to_string(),
+            Kind::Quit { .. } => row.title.clone(),
             Kind::Hint | Kind::Action { .. } => return Vec::new(),
         };
         let mut list = vec![action(0, primary, Act::Primary, "return")];
@@ -2091,6 +2100,9 @@ impl Controller {
                 add(format!("Copy “{line}”"), Act::Copy(line), "doc.on.doc");
             }
             Kind::Setting { url, .. } => add("Copy Link".into(), Act::Copy(url.clone()), "link"),
+            Kind::Quit { path: Some(path), force: false } => {
+                add(format!("Force {}", row.title), Act::Quit { path: path.clone(), force: true }, "exclamationmark.octagon");
+            }
             Kind::Script { saved, .. } | Kind::Card { saved, .. } => {
                 // Whichever of the two Return does not do.
                 match &row.kind {
@@ -2252,6 +2264,7 @@ impl Controller {
                 Kind::Script { saved, .. } if saved.keep => " — Keep Card Open".to_string(),
                 Kind::Card { .. } => " — Keep Card Open".to_string(),
                 Kind::Script { .. } => " — Run Script".to_string(),
+                Kind::Quit { .. } => String::new(),
                 Kind::Clip { .. } | Kind::File { .. } => format!(" — {}", row.action()),
                 Kind::Setting { .. } => format!(" — {}", row.action()),
                 Kind::Brew { .. } if row.action().is_empty() => String::new(),
@@ -2318,6 +2331,11 @@ impl Controller {
                 Kind::Value { .. } => Subject::Calc,
                 Kind::Link { .. } => Subject::Link,
                 Kind::Ask { .. } | Kind::Answer { .. } | Kind::Script { .. } | Kind::Card { .. } => Subject::Ask,
+                Kind::Quit { path: Some(path), .. } => {
+                    icon = self.icon(path);
+                    Subject::App(&icon, path)
+                }
+                Kind::Quit { path: None, .. } => Subject::Notice,
                 Kind::Notice { .. } => Subject::Notice,
                 Kind::Clip { .. } => Subject::Clip,
                 Kind::File { .. } => Subject::File,
@@ -2395,6 +2413,11 @@ impl Controller {
             }
             Kind::Action { act, .. } => {
                 self.run_action(act);
+                return;
+            }
+            Kind::Quit { path, force } => {
+                self.dismiss();
+                quit_apps(path.as_deref(), *force);
                 return;
             }
             Kind::Card { saved, .. } | Kind::Script { saved: saved @ scripts::Saved { keep: true, .. }, .. } => {
@@ -2544,6 +2567,7 @@ impl Controller {
             Kind::File { path, .. } => picture(self.icon(path)),
             Kind::Setting { icon, .. } => picture(self.pane_icon(icon)),
             Kind::Clip { icon_path: Some(path), .. } => picture(self.icon(path)),
+            Kind::Quit { path: Some(path), .. } => picture(self.icon(path)),
             Kind::Script { saved, .. } if saved.icon.is_some() => match scripts::icon_named(saved.icon.as_deref().unwrap_or_default()) {
                 scripts::Icon::File(path) => picture(self.picture(&path.to_string_lossy())),
                 scripts::Icon::Symbol(name) => {
@@ -2563,6 +2587,9 @@ impl Controller {
                     Kind::Action { symbol, .. } => symbol,
                     Kind::Ask { .. } => "sparkles",
                     Kind::Script { .. } | Kind::Card { .. } => "applescript",
+                    Kind::Quit { force: true, .. } => "exclamationmark.octagon",
+                    Kind::Quit { .. } => "xmark.circle",
+                    Kind::Hint if row.id == "quit:none" => "xmark.circle",
                     Kind::Hint if row.id == "script:none" => "applescript",
                     Kind::Notice { .. } => "exclamationmark.triangle",
                     Kind::Clip { .. } => "doc.on.clipboard",
@@ -2962,6 +2989,83 @@ fn file_row(hit: &files::Hit) -> Row {
         title: hit.name.clone(),
         subtitle: Some(clipboard::pretty_parent(&hit.path)),
         kind: Kind::File { path: hit.path.clone() },
+    }
+}
+
+/// The apps that are open with a Dock icon, by name: path and name. This
+/// app and Finder are left out; neither is something to quit from here.
+fn open_apps() -> Vec<(String, String)> {
+    let own = own_bundle();
+    let mut found: Vec<(String, String)> = Vec::new();
+    for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+        if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+            continue;
+        }
+        if app.bundleIdentifier().is_some_and(|id| id.to_string() == "com.apple.finder") {
+            continue;
+        }
+        let Some(path) = app.bundleURL().and_then(|u| u.path()).map(|p| p.to_string()) else { continue };
+        let Some(name) = app.localizedName().map(|n| n.to_string()) else { continue };
+        if own.as_deref() != Some(path.as_str()) && !found.iter().any(|(p, _)| *p == path) {
+            found.push((path, name));
+        }
+    }
+    found.sort_by_key(|(_, name)| name.to_lowercase());
+    found
+}
+
+/// `quit …` and `force quit …`: the open apps the words pick, one row each,
+/// then one row for all of them. `all` leaves only that row.
+fn quit_rows(force: bool, filter: &str) -> Vec<Row> {
+    let verb = if force { "Force Quit" } else { "Quit" };
+    let open = open_apps();
+    let all = |count: usize| Row {
+        id: "quit:all".into(),
+        title: format!("{verb} All Apps"),
+        subtitle: Some(format!("{count} open, Finder stays{}", if force { " · unsaved changes are lost" } else { "" })),
+        kind: Kind::Quit { path: None, force },
+    };
+    let mut rows: Vec<Row> = if filter == "all" {
+        Vec::new()
+    } else {
+        open.iter()
+            .filter(|(_, name)| apps::quit_matches(name, filter))
+            .take(MAX_ROWS - 1)
+            .map(|(path, name)| Row {
+                id: format!("quit:{path}"),
+                title: format!("{verb} {name}"),
+                subtitle: force.then(|| "Unsaved changes are lost".to_string()),
+                kind: Kind::Quit { path: Some(path.clone()), force },
+            })
+            .collect()
+    };
+    // All of them is offered with no words typed, with "all", or as it is typed.
+    if !open.is_empty() && (filter.is_empty() || "all".starts_with(filter)) {
+        rows.push(all(open.len()));
+    }
+    if rows.is_empty() {
+        rows.push(Row {
+            id: "quit:none".into(),
+            title: if open.is_empty() { "No apps are open".into() } else { "No open app by that name".into() },
+            subtitle: None,
+            kind: Kind::Hint,
+        });
+    }
+    rows
+}
+
+/// Ask the app at `path` to quit, or every open app; `force` does not ask.
+fn quit_apps(path: Option<&str>, force: bool) {
+    let wanted: Vec<String> = match path {
+        Some(path) => vec![path.to_string()],
+        None => open_apps().into_iter().map(|(path, _)| path).collect(),
+    };
+    for app in NSWorkspace::sharedWorkspace().runningApplications().iter() {
+        let Some(at) = app.bundleURL().and_then(|u| u.path()).map(|p| p.to_string()) else { continue };
+        if wanted.contains(&at) {
+            event_log(&format!("{} {at}", if force { "force quit" } else { "quit" }));
+            if force { app.forceTerminate() } else { app.terminate() };
+        }
     }
 }
 

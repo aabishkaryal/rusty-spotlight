@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 pub const KEYWORD: &str = "script";
 const EXTENSION: &str = "applescript";
-const BUILTIN_KEYWORDS: &[&str] = &["script", "file", "folder", "clip", "brew"];
+const BUILTIN_KEYWORDS: &[&str] = &["script", "quit", "file", "folder", "clip", "brew"];
 
 static CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
 static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
